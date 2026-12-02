@@ -109,6 +109,8 @@ struct LogoReading { let enabled: Bool; let level: Double }
 protocol LogoOutput: AnyObject {
     func read() -> LogoReading?
     @discardableResult func write(_ level: Double) -> Bool
+    /// Writes with the lid open are refused unless the controller is in a lid-open drive.
+    var openLidWrites: Bool { get set }
     /// True if the readback shows `level` (within one PWM step).
     func shows(_ level: Double, _ r: LogoReading) -> Bool
 }
@@ -121,6 +123,7 @@ final class LogoLED: LogoOutput, @unchecked Sendable {  // immutable IOKit handl
     private let node: io_registry_entry_t
     private let hz: Double
     private let period: Double
+    var openLidWrites = false
 
     init?() {
         let n = IORegistryEntryFromPath(kIOMainPortDefault, Self.nodePath)
@@ -159,7 +162,7 @@ final class LogoLED: LogoOutput, @unchecked Sendable {  // immutable IOKit handl
     /// Never writes while the physical lid is open: macOS owns the LED then.
     @discardableResult
     func write(_ level: Double) -> Bool {
-        guard Lid.hardwareClosed() else { return false }
+        guard openLidWrites || Lid.hardwareClosed() else { return false }
         let l = min(1, max(0, level.isFinite ? level : 0))
         let duty = min(UInt64((l * Self.dutyOne).rounded()), UInt64(Self.dutyOne) - 1)
         return IORegistryEntrySetCFProperties(node, [
@@ -186,6 +189,7 @@ final class FakeLogoLED: LogoOutput {
     private(set) var level = 0.0
     private(set) var writes = 0
     func read() -> LogoReading? { LogoReading(enabled: level > 0, level: level) }
+    var openLidWrites = false
     func write(_ level: Double) -> Bool { self.level = min(1, max(0, level)); writes += 1; return true }
     func shows(_ level: Double, _ r: LogoReading) -> Bool { abs(r.level - min(1, max(0, level))) < 0.001 }
     /// What macOS does when the lid closes: switches its own logo off.
@@ -205,6 +209,14 @@ final class LogoLight {
     private let clock: () -> Double
     /// Brightness cap 0…1 (setting and quiet hours).
     var cap: () -> Double = { 1 }
+    /// "Show status with the lid open" setting.
+    var lidOpenMode: () -> Bool = { false }
+    /// Battery low: a dark gap and one blip every 10 s on top of the pattern (the agents stay visible).
+    var lowBatteryOverlay = false
+    /// macOS's own logo level, saved when a lid-open drive starts and put back when it ends.
+    private var macOSLevel: Double?
+    private var drivingOpen = false
+    static let openSettle: Double = 1
 
     private(set) var phase: Phase = .released
     private(set) var pattern: LogoPattern = .off
@@ -290,11 +302,29 @@ final class LogoLight {
     func frame() {
         let now = clock()
         if let end = demoUntil, end <= now { demoUntil = nil; demoStart = nil }
-        guard active || demoUntil != nil, let out = output, lidClosed() else {
-            if closedAt != nil || phase != .released || lastLevel != nil { release() }
+        let closed = lidClosed()
+        guard active || demoUntil != nil, let out = output, closed || lidOpenMode() else {
+            if closedAt != nil || phase != .released || lastLevel != nil || drivingOpen { release() }
             return
         }
-        if closedAt == nil { closedAt = now; enter(.settling, now) }
+        if closed {
+            if drivingOpen {
+                // Lid just closed during a lid-open drive: macOS takes the logo away for ~10 s; settle as usual.
+                drivingOpen = false
+                out.openLidWrites = false
+                macOSLevel = nil
+                lastLevel = nil
+                phase = .released
+            }
+            if closedAt == nil { closedAt = now; enter(.settling, now) }
+        } else if !drivingOpen {
+            // Lid open with the lid-open setting: give macOS a moment (it restores its own level when the lid
+            // opens), remember that level, then drive the logo.
+            closedAt = nil
+            drivingOpen = true
+            lastLevel = nil
+            enter(.settling, now)
+        }
         recordFrame(now)
         let reading = out.read()
 
@@ -305,6 +335,12 @@ final class LogoLight {
         switch phase {
         case .released:
             enter(.settling, now)
+        case .settling where drivingOpen:
+            if now - phaseSince >= Self.openSettle {
+                macOSLevel = reading.map { $0.enabled ? $0.level : 0 }
+                out.openLidWrites = true
+                enter(.showing, now)
+            }
         case .settling:
             let since = now - (closedAt ?? now)
             let macOSDone = reading.map { !$0.enabled } ?? true
@@ -328,6 +364,10 @@ final class LogoLight {
                 level = LogoPattern.level(current, at: now - start)
             } else {
                 level = LogoPattern.level(pattern, at: now - patternSince)
+                if lowBatteryOverlay, pattern != .lowBattery {
+                    let x = now.truncatingRemainder(dividingBy: 10)
+                    if x < 0.4 { level = 0 } else if x < 0.55 { level = 0.25 }
+                }
             }
         }
 
@@ -341,9 +381,9 @@ final class LogoLight {
             }
         }
         switch phase {
-        case .settling: schedule(0.5)
+        case .settling: schedule(drivingOpen ? 0.25 : 0.5)
         case .armed: schedule(1.0 / 30)
-        default: schedule(current.frameInterval)
+        default: schedule(lowBatteryOverlay ? min(current.frameInterval, 0.05) : current.frameInterval)
         }
     }
 
@@ -360,7 +400,17 @@ final class LogoLight {
         timer?.invalidate()
         timer = nil
         timerInterval = 0
-        if let last = lastLevel, last > 0, let out = output { _ = out.write(0) }
+        if let out = output {
+            if drivingOpen, !lidClosed() {
+                // Lid-open drive ends: put macOS's own level back (it also re-takes the logo on its next change).
+                if let saved = macOSLevel { _ = out.write(saved) }
+            } else if let last = lastLevel, last > 0 {
+                _ = out.write(0)
+            }
+            out.openLidWrites = false
+        }
+        drivingOpen = false
+        macOSLevel = nil
         lastLevel = nil
         closedAt = nil
         phase = .released
@@ -403,18 +453,20 @@ final class LogoLight {
 
 // MARK: - `Halo --logo-test <seconds>`: every pattern on the real LED, with hardware readback
 
-/// Close the lid and watch. Keeps the Mac awake lid-closed for the test only, and prints one JSON
-/// line per half second. Uses no saved preferences.
+/// Close the lid and watch; prints one JSON line per half second. Uses no saved preferences.
+/// It does not keep the Mac awake itself: use Play Test Patterns in the Halo menu for that, or disable
+/// sleep by hand first (`sudo pmset -a disablesleep 1`, and `0` afterwards).
 @MainActor
 func runLogoTest(seconds: Double) -> Never {
     guard let led = LogoLED() else { print("{\"error\":\"no lit logo on this Mac\"}"); exit(2) }
-    var assertion: IOPMAssertionID = 0
+    guard Keeper.sleepDisabled else {
+        print("{\"error\":\"Closing the lid would put the Mac to sleep. Use Play Test Patterns in the Halo menu, or run sudo pmset -a disablesleep 1 first (and 0 afterwards).\"}")
+        exit(2)
+    }
     let light = LogoLight(output: led, lidClosed: { Lid.hardwareClosed() })
     light.settleSeconds = 10
     func finish(_ why: String) -> Never {
         light.shutdown()
-        RootDomain.shared.setLidSleepDisabled(false)
-        if assertion != 0 { IOPMAssertionRelease(assertion) }
         print("{\"end\":\"\(why)\",\"writes\":\(light.writes),\"failures\":\(light.failures),\"reclaims\":\(light.reclaims)}")
         exit(0)
     }
@@ -426,11 +478,7 @@ func runLogoTest(seconds: Double) -> Never {
         s.resume()
         sources.append(s)
     }
-    let kr = RootDomain.shared.setLidSleepDisabled(true)
-    IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
-                                IOPMAssertionLevel(kIOPMAssertionLevelOn), "Halo logo test" as CFString, &assertion)
-    print("{\"start\":true,\"lidClosed\":\(Lid.hardwareClosed()),\"lidSleepOverride\":\(kr),\"lidCausesSleep\":\(RootDomain.shared.lidCausesSleep.map { "\($0)" } ?? "null")}")
-    if kr != KERN_SUCCESS { finish("lid sleep override refused") }
+    print("{\"start\":true,\"lidClosed\":\(Lid.hardwareClosed())}")
     let start = Date().timeIntervalSince1970
     light.setActive(true)
     light.startDemo(seconds: seconds)

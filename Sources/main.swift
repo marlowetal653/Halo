@@ -8,25 +8,21 @@ func argument(after flag: String) -> String? {
 
 // Hook mode first: Claude Code and Codex wait for it, it must exit fast without any UI.
 if let agent = argument(after: "--hook") { HookMode.run(agent: agent) }
-if arguments.contains("--lid-guard") { runLidGuard() }
+// The root keeper (started through launchd when Halo turns on): --keeper <appPid> <uid> <lease> <autoOff%>
+if let i = arguments.firstIndex(of: "--keeper"), i + 4 < arguments.count,
+   let appPid = Int32(arguments[i + 1]), let uid = uid_t(arguments[i + 2]), let autoOff = Int(arguments[i + 4]) {
+    runKeeper(appPid: appPid, uid: uid, lease: arguments[i + 3], autoOff: autoOff)
+}
 
-/// The hardware checks and --lid-reset clear the system-wide lid-sleep override when they end, which
-/// would silently undo a running Halo. Refuse while the menu-bar app runs.
+/// --logo-test drives the logo itself, so it would fight a running Halo for the LED.
 func refuseWhileHaloRuns(_ what: String) {
     let me = getpid()
     let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "app.halo.Halo")
         .filter { $0.processIdentifier != me }
     if !others.isEmpty {
-        print("{\"error\":\"Quit the Halo menu-bar app first: \(what) resets the lid-sleep override it holds.\"}")
+        print("{\"error\":\"Quit the Halo menu-bar app first: \(what) drives the logo too.\"}")
         exit(2)
     }
-}
-if arguments.contains("--lid-check") { refuseWhileHaloRuns("--lid-check"); runLidCheck() }
-if arguments.contains("--lid-reset") {
-    refuseWhileHaloRuns("--lid-reset")
-    let kr = RootDomain.shared.setLidSleepDisabled(false)
-    print(kr == KERN_SUCCESS ? "lid sleep restored" : "failed (\(kr))")
-    exit(kr == KERN_SUCCESS ? 0 : 1)
 }
 if arguments.contains("--selftest") { MainActor.assumeIsolated { runSelfTest() } }
 if arguments.contains("--logo-test") {

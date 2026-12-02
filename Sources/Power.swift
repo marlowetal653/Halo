@@ -2,7 +2,7 @@ import Foundation
 import IOKit
 import IOKit.ps
 
-/// IOPMrootDomain, looked up once: lid sensor, lid-sleep state and the lid-sleep override.
+/// IOPMrootDomain, looked up once: lid sensor, sleep state, last sleep reason.
 final class RootDomain: @unchecked Sendable {  // immutable IOKit handle
     static let shared = RootDomain()
     let service: io_service_t
@@ -18,26 +18,10 @@ final class RootDomain: @unchecked Sendable {  // immutable IOKit handle
 
     /// The physical lid sensor.
     var lidClosed: Bool { flag("AppleClamshellState") ?? false }
-    /// false while lid-close sleep is overridden. Only meaningful while the lid is closed.
-    var lidCausesSleep: Bool? { flag("AppleClamshellCausesSleep") }
     /// e.g. "Clamshell Sleep", "Idle Sleep", "Low Power Sleep".
     var lastSleepReason: String? {
         guard service != 0 else { return nil }
         return IORegistryEntryCreateCFProperty(service, "Last Sleep Reason" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String
-    }
-
-    /// kPMSetClamshellSleepState (selector 12 in Apple's open-source IOPMLibDefs.h): with 1, closing the
-    /// lid no longer puts the Mac to sleep. No admin rights. The setting is system-wide, so Halo always
-    /// sets it back to 0 when it stops (see LidAwake and the helper in runLidGuard).
-    @discardableResult
-    func setLidSleepDisabled(_ disabled: Bool) -> kern_return_t {
-        guard service != 0 else { return KERN_FAILURE }
-        var connection: io_connect_t = 0
-        let opened = IOServiceOpen(service, mach_task_self_, 0, &connection)
-        guard opened == KERN_SUCCESS else { return opened }
-        defer { IOServiceClose(connection) }
-        var value: UInt64 = disabled ? 1 : 0
-        return IOConnectCallScalarMethod(connection, 12, &value, 1, nil, nil)
     }
 }
 

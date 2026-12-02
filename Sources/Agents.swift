@@ -392,6 +392,8 @@ struct StatusResult: Equatable {
     var rows: [AgentRow] = []
     /// Why "error" (for the menu).
     var errorReason: String?
+    /// Unplugged and close to the auto-off level: an overlay on the pattern, never hiding the agents.
+    var lowBattery = false
     static let empty = StatusResult()
 }
 
@@ -465,15 +467,16 @@ enum StatusEngine {
             return b.percent < (i.autoOffPercent > 0 ? i.autoOffPercent + 5 : 20)
         }()
 
+        // Low battery never hides an agent: it is an overlay, and the whole pattern only when nothing else shows.
         let status: LogoStatus
         if needsYou { status = .needsYou }
         else if failed { status = .error }
-        else if lowBattery { status = .lowBattery }
         else if working { status = .working }
         else if worked { status = .allDone }
+        else if lowBattery { status = .lowBattery }
         else { status = .off }
         return StatusResult(status: status, waitingSince: needsYou ? waitingSince : nil,
                             rows: rows.sorted { ($0.attention ? 0 : 1, $0.label) < ($1.attention ? 0 : 1, $1.label) },
-                            errorReason: failed ? reason : nil)
+                            errorReason: failed ? reason : nil, lowBattery: lowBattery)
     }
 }

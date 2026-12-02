@@ -4,7 +4,7 @@ Halo end-to-end simulation: the real app binary in --simulate mode, with
 
   - a fake lid (a file containing "open" / "closed"),
   - a fake LED (levels are logged, the real logo is never touched),
-  - no real keep-awake override (the helper process runs but only pretends),
+  - no real keep-awake (the root keeper runs as a normal child and only pretends to call pmset),
   - a fake Claude Code registry (session files whose pids are `sleep` processes),
   - hook events fed through the real hook path (`Halo --hook claude|codex`),
   - throw-away preferences and folders under tests/out/ (your ~/.claude, ~/.codex, ~/.halo are not used).
@@ -106,11 +106,14 @@ def main():
     before = open(real_settings).read() if os.path.exists(real_settings) else None
     s = Sim()
     try:
-        ok = s.wait(lambda t: t.get("on") and t.get("helper"), 15)
+        ok = s.wait(lambda t: t.get("on") and t.get("keeper"), 15)
         t = s.tick()
-        check("Halo turns on, keep-awake helper running", ok and alive(t.get("helper", 0)), json.dumps(t))
-        check("the helper only pretends (the real lid-sleep override is never used)", t.get("helperDry") is True, json.dumps(t))
-        helper = t.get("helper", 0)
+        check("Halo turns on, keeper running", ok and alive(t.get("keeper", 0)), json.dumps(t))
+        time.sleep(0.5)
+        keeper_lines = [l.get("keeper", "") for l in s.lines() if "keeper" in l and isinstance(l.get("keeper"), str)]
+        check("the keeper only pretends (pmset is never called in a simulation)",
+              any("disablesleep 1 (dry run)" in k for k in keeper_lines), json.dumps(keeper_lines))
+        helper = t.get("keeper", 0)
         check("lid open: LED left to macOS", t.get("phase") == "released" and t.get("writes") == 0, json.dumps(t))
 
         a = sleeper()
@@ -172,12 +175,12 @@ def main():
         check("below 15% → Halo turns itself off, LED off", ok and t.get("led") == 0 and t.get("phase") == "released"
               and "battery" in t.get("safety", ""), json.dumps(t))
         time.sleep(1)
-        check("keep-awake helper gone after turning off", not alive(helper))
+        check("keeper gone after turning off", not alive(helper))
 
         s.set_battery("80 ac")
         open(os.path.join(s.home, "sim-toggle"), "w").write("1")
-        ok = s.wait(lambda t: t.get("on") and t.get("helper"))
-        helper2 = s.tick().get("helper", 0)
+        ok = s.wait(lambda t: t.get("on") and t.get("keeper"))
+        helper2 = s.tick().get("keeper", 0)
         check("turned on again from the menu action", ok, json.dumps(s.tick()))
         b = sleeper()
         s.registry(b.pid, "agent-b", "busy")
@@ -187,9 +190,21 @@ def main():
         shut = next((l for l in s.lines() if l.get("event") == "shutdown"), {})
         check("quit with the lid closed → LED off", shut.get("led") == 0, json.dumps(shut))
         time.sleep(1)
-        check("quit → keep-awake helper gone", helper2 and not alive(helper2))
+        check("quit → keeper gone", helper2 and not alive(helper2))
         after = open(real_settings).read() if os.path.exists(real_settings) else None
         check("your real ~/.claude/settings.json was not touched", after == before)
+
+        # The app is killed (kill -9, a crash): the keeper sees it at once and gives sleep back.
+        s = Sim()
+        ok = s.wait(lambda t: t.get("on") and t.get("keeper"), 15)
+        keeper = s.tick().get("keeper", 0)
+        os.kill(s.app.pid, signal.SIGKILL)
+        s.app.wait(timeout=10)
+        end = time.time() + 5
+        while time.time() < end and alive(keeper): time.sleep(0.1)
+        stopped = [l.get("keeper") for l in s.lines() if isinstance(l.get("keeper"), str) and "stopped" in l.get("keeper")]
+        check("app killed -9 → keeper stops at once and restores sleep", ok and not alive(keeper)
+              and any("app exited" in x or "app is gone" in x for x in stopped), json.dumps(stopped))
     finally:
         for p in sleepers:
             if p.poll() is None: p.kill()

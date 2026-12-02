@@ -284,7 +284,9 @@ func runSelfTest() -> Never {
     var i10 = base; i10.tracker.busySeenAt = T0 - 30
     ok("status: registry busy seen since you looked → all done", S(i10).status == .allDone)
     var i11 = base; i11.battery = Battery(percent: 18, onBattery: true); i11.registry = [R("s", "busy")]
-    ok("status: low battery beats working", S(i11).status == .lowBattery)
+    ok("status: low battery never hides working (shown as an overlay)", S(i11).status == .working && S(i11).lowBattery)
+    var i11b = base; i11b.battery = Battery(percent: 18, onBattery: true)
+    ok("status: low battery alone → the low-battery pattern", S(i11b).status == .lowBattery)
     i11.battery = Battery(percent: 18, onBattery: false)
     ok("status: plugged in → no low battery", S(i11).status == .working)
     i11.battery = Battery(percent: 21, onBattery: true)
@@ -388,6 +390,33 @@ func runSelfTest() -> Never {
     let cperm = ((try? fm.attributesOfItem(atPath: Env.codexHome.appendingPathComponent("hooks.json").path))?[.posixPermissions] as? NSNumber)?.intValue
     ok("installer: a new hooks file is private (600)", cperm == 0o600)
 
+    // MARK: Reliable keep-awake (root keeper)
+    let leaseDir = tmp.appendingPathComponent("lease")
+    try? fm.createDirectory(at: leaseDir, withIntermediateDirectories: true)
+    let leasePath = leaseDir.appendingPathComponent("keeper.lease").path
+    ok("keeper: no lease → not valid", !keeperLeaseValid(leasePath, uid: getuid()))
+    fm.createFile(atPath: leasePath, contents: Data())
+    ok("keeper: your regular lease file → valid", keeperLeaseValid(leasePath, uid: getuid()))
+    ok("keeper: a lease owned by someone else → not valid", !keeperLeaseValid(leasePath, uid: getuid() + 1))
+    let linkPath = leaseDir.appendingPathComponent("link.lease").path
+    try? fm.createSymbolicLink(atPath: linkPath, withDestinationPath: leasePath)
+    ok("keeper: a symlinked lease → not valid (root never follows links)", !keeperLeaseValid(linkPath, uid: getuid()))
+    let calm = ProcessInfo.ThermalState.nominal
+    ok("keeper: everything fine → keeps the Mac awake",
+       keeperStopReason(leaseValid: true, appAlive: true, thermal: calm, battery: Battery(percent: 50, onBattery: true), autoOff: 15) == nil)
+    ok("keeper: lease gone → stops", keeperStopReason(leaseValid: false, appAlive: true, thermal: calm, battery: nil, autoOff: 15) != nil)
+    ok("keeper: app gone → stops", keeperStopReason(leaseValid: true, appAlive: false, thermal: calm, battery: nil, autoOff: 15) != nil)
+    ok("keeper: serious heat → stops", keeperStopReason(leaseValid: true, appAlive: true, thermal: .serious, battery: nil, autoOff: 15) == "too hot")
+    ok("keeper: battery below auto-off → stops",
+       keeperStopReason(leaseValid: true, appAlive: true, thermal: calm, battery: Battery(percent: 12, onBattery: true), autoOff: 15) != nil
+       && keeperStopReason(leaseValid: true, appAlive: true, thermal: calm, battery: Battery(percent: 12, onBattery: false), autoOff: 15) == nil
+       && keeperStopReason(leaseValid: true, appAlive: true, thermal: calm, battery: Battery(percent: 5, onBattery: true), autoOff: 0) == nil)
+    let cmd = Keeper.submitCommand(binary: "/Apps/My Halo's/Halo", appPid: 42, uid: 501, lease: "/Users/o'neil/.halo/keeper.lease", autoOff: 15)
+    ok("keeper: launchd command quotes paths with spaces and quotes",
+       cmd.contains(#"'/Apps/My Halo'\''s/Halo' '--keeper' '42' '501' '/Users/o'\''neil/.halo/keeper.lease' '15'"#)
+       && cmd.hasPrefix("/bin/launchctl remove app.halo.keeper"))
+    ok("keeper: AppleScript string escapes quotes and backslashes", KeepAwake.appleScriptString(#"a "b" \c"#) == #""a \"b\" \\c""#)
+
     // MARK: Logo controller (fake LED, manual clock and lid)
     let led = FakeLogoLED()
     var now = 5000.0, closed = false, cap = 1.0
@@ -434,6 +463,40 @@ func runSelfTest() -> Never {
     let litBeforeQuit = led.level > 0
     light.shutdown()
     ok("logo: quit → LED off", litBeforeQuit && led.level == 0 && light.phase == .released)
+    // Lid-open mode: drives the logo with the lid open, then puts macOS's own level back.
+    let openLED = FakeLogoLED()
+    _ = openLED.write(0.8)                        // macOS's own glow with the lid open
+    var openNow = 9000.0, openClosed = false, openMode = true
+    let openLight = LogoLight(output: openLED, lidClosed: { openClosed }, clock: { openNow })
+    openLight.lidOpenMode = { openMode }
+    openLight.settleSeconds = 10
+    openLight.setActive(true); openLight.update(.working)
+    ok("logo: lid-open mode waits a moment before driving", openLight.phase == .settling && openLED.level == 0.8)
+    openNow += 1.1; openLight.frame()
+    ok("logo: lid-open mode shows the status with the lid open", openLight.phase == .showing && (0.149...0.701).contains(openLED.level)
+       && openLED.openLidWrites)
+    openMode = false; openNow += 0.1; openLight.frame()
+    ok("logo: lid-open mode off → macOS's own level is put back", openLight.phase == .released && openLED.level == 0.8
+       && !openLED.openLidWrites)
+    openMode = true; openNow += 0.1; openLight.frame(); openNow += 1.1; openLight.frame()
+    openClosed = true; openLED.macOSSwitchesOff(); openNow += 0.1; openLight.frame()
+    ok("logo: lid closed during a lid-open drive → settles like a normal close", openLight.phase == .settling && !openLED.openLidWrites)
+    openLight.shutdown()
+    // Low battery overlay: a dark gap and a blip every 10 s, the pattern in between.
+    let batLED = FakeLogoLED()
+    var batNow = 20_000.0
+    let batLight = LogoLight(output: batLED, lidClosed: { true }, clock: { batNow })
+    batLight.settleSeconds = 0
+    batLight.setActive(true); batLight.update(.allDone)
+    batNow += 0.6; batLight.frame(); batNow += 3.1; batLight.frame()
+    batLight.lowBatteryOverlay = true
+    batNow = 20_010.2; batLight.frame()
+    let gap = batLED.level
+    batNow = 20_010.45; batLight.frame()
+    let blip = batLED.level
+    batNow = 20_013.0; batLight.frame()
+    ok("logo: low battery overlay = dark gap, blip, then the pattern", gap == 0 && abs(blip - 0.25) < 0.001 && abs(batLED.level - 0.35) < 0.001)
+    batLight.shutdown()
     let none = LogoLight(output: nil, lidClosed: { true }, clock: { now })
     none.setActive(true); none.update(.needsYou)
     ok("logo: Mac without the lit logo → nothing happens", !none.isSupported && none.phase == .released && none.writes == 0)

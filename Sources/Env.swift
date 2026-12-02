@@ -68,7 +68,7 @@ enum Env {
 
     /// Simulation: one JSON line per event in <HALO_HOME>/sim-status.jsonl.
     static func simLog(_ object: [String: Any]) {
-        guard simulating else { return }
+        guard dryRun else { return }   // the simulated app, and its dry-run keeper child
         var o = object
         o["t"] = Date().timeIntervalSince1970
         guard var line = try? JSONSerialization.data(withJSONObject: o, options: [.sortedKeys]) else { return }

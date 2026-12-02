@@ -6,7 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let settings: Settings
     let simulateSeconds: Double?
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    let awake = LidAwake()
+    let awake = KeepAwake()
     let logo: LogoLight
     let events = EventLog()
     var tracker = Tracker()
@@ -24,6 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var sleptAt: Date?
     var lastSafetyCheck: Double = 0
     var lastRotate: Double = 0
+    var sleepStuck = false
     var demoKeptAwake = false
     var demoEnd: DispatchWorkItem?
     let started = Date().timeIntervalSince1970
@@ -42,6 +43,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         logo = LogoLight(output: LogoLight.defaultOutput())
         super.init()
         logo.cap = { [weak self] in self?.settings.cap(at: Date()) ?? 1 }
+        awake.autoOff = { [weak self] in self?.settings.batteryAutoOff ?? 15 }
+        logo.lidOpenMode = { [weak self] in self?.settings.logoLidOpen ?? false }
         awake.onGiveUp = { [weak self] why in
             guard let self else { return }
             self.safetyNote = "Halo turned off: \(why)."
@@ -68,7 +71,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         Env.ensureHome()
         EventLog.rotate()
-        if !settings.haloOn && simulateSeconds == nil { LidAwake.clearLeftover() }
+        // A keeper from a previous run stops by itself (it guards one app process). Sleep left disabled
+        // without a keeper (crash, restart, another tool) is offered for repair in the menu.
+        sleepStuck = simulateSeconds == nil && KeepAwake.sleepStuck
         statusItem.menu = NSMenu()
         statusItem.menu?.delegate = self
         statusItem.button?.setAccessibilityLabel("Halo")
@@ -180,7 +185,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func didWake() {
-        awake.nudge()
         guard let s = sleptAt else { return }
         sleptAt = nil
         let mins = max(1, Int(Date().timeIntervalSince(s) / 60))
@@ -199,7 +203,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if closed != lidWasClosed {
             lidWasClosed = closed
             if closed { closedSince = now } else { closedSince = nil; ackAt = now }
-            awake.nudge()   // re-assert the override at every lid change, in case something cleared it
         }
         if now - lastRotate > 3600 { lastRotate = now; EventLog.rotate() }
         events.refresh(now: now)
@@ -208,6 +211,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hookSessions = HookFold.fold(events.events)
         battery = Battery.read()
 
+        awake.verify()          // the keeper may have stopped by itself (heat, battery, killed): Halo is then off
         safetyCheck(now: now)
 
         var i = StatusInputs()
@@ -223,6 +227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         result = StatusEngine.compute(i)
         let pattern = LogoPattern.pattern(for: result.status, waitingFor: result.waitingSince.map { now - $0 },
                                           escalation: settings.escalation, escalateAfter: Env.escalateAfter)
+        logo.lowBatteryOverlay = result.lowBattery && result.status != .lowBattery
         logo.update(pattern)
         updateIcon()
         if simulateSeconds != nil { simulationStep(now: now, pattern: pattern) }
@@ -338,6 +343,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menu.addItem(action(on ? "Turn Halo Off" : "Turn Halo On", #selector(toggle), key: "t"))
         for note in [awake.problem, safetyNote, sleepNote].compactMap({ $0 }) { menu.addItem(info("⚠︎ " + note)) }
+        if !on && sleepStuck {
+            menu.addItem(info("⚠︎ Sleep is disabled by a leftover setting (pmset disablesleep)"))
+            menu.addItem(action("   Repair: Give Sleep Back to the Mac…", #selector(repairSleep)))
+        }
         if on, settings.batteryAutoOff > 0 {
             menu.addItem(info("Turns off below \(settings.batteryAutoOff)% battery or if the Mac gets too hot"))
         }
@@ -370,6 +379,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let s = NSMenu()
         if logo.isSupported {
             s.addItem(check("Logo Light", settings.logoEnabled, #selector(toggleLogo)))
+            s.addItem(check("   Show Status With the Lid Open", settings.logoLidOpen, #selector(toggleLidOpen)))
             for pct in [100, 60, 30] {
                 let it = check("   Brightness \(pct)%", Int((settings.brightness * 100).rounded()) == pct, #selector(setBrightness(_:)))
                 it.tag = pct
@@ -399,7 +409,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func logoLine() -> String {
         if !(awake.isOn || logo.demoRunning) { return "off (Halo is off)" }
         if !settings.logoEnabled && !logo.demoRunning { return "off (turned off in Settings)" }
-        if !lidWasClosed { return "\(result.status.label) · shows when the lid is closed" }
+        if !lidWasClosed && !settings.logoLidOpen { return "\(result.status.label) · shows when the lid is closed" }
         switch logo.phase {
         case .released, .settling: return "lid closed, waiting for macOS to dim its logo…"
         case .armed: return LogoPattern.armed.label
@@ -428,6 +438,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func toggleLogo() { settings.logoEnabled.toggle(); logo.setActive(awake.isOn && !demoKeptAwake && settings.logoEnabled) }
+    @objc func toggleLidOpen() { settings.logoLidOpen.toggle(); logo.frame() }
     @objc func setBrightness(_ sender: NSMenuItem) { settings.brightness = Double(sender.tag) / 100 }
     @objc func toggleQuiet() { settings.quietHours.toggle() }
     @objc func toggleEscalation() { settings.escalation.toggle() }
@@ -438,6 +449,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         catch { alert("Could not change Open at Login", error.localizedDescription) }
     }
     @objc func quit() { shutdown(); NSApp.terminate(nil) }
+    @objc func repairSleep() {
+        if let failure = KeepAwake.repair() { alert("Could not give sleep back", failure) }
+        sleepStuck = KeepAwake.sleepStuck
+    }
 
     /// A clickable menu row that calls back into this delegate.
     func action(_ title: String, _ sel: Selector, key: String = "") -> NSMenuItem {
@@ -472,7 +487,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func simulationStep(now: Double, pattern: LogoPattern) {
         let led = logo.output as? FakeLogoLED
-        Env.simLog(["tick": true, "on": awake.isOn, "helper": awake.helperPid.map { Int($0) } ?? 0, "helperDry": awake.helperDry,
+        Env.simLog(["tick": true, "on": awake.isOn, "keeper": awake.pid.map { Int($0) } ?? 0,
                     "lidClosed": lidWasClosed, "status": result.status.rawValue, "pattern": pattern.rawValue,
                     "phase": logo.phase.rawValue, "logoPattern": logo.pattern.rawValue, "level": logo.lastLevel ?? -1,
                     "led": led?.level ?? -1, "writes": logo.writes, "failures": logo.failures,
