@@ -11,6 +11,14 @@ import IOKit.pwr_mgt
 
 nonisolated(unsafe) private var guardStopRequested: sig_atomic_t = 0
 
+/// Exit codes the app understands. `tooHot` is a safety stop: the app turns Halo off and does not restart it.
+enum GuardExit {
+    static let refused: Int32 = 3
+    static let leaseBroken: Int32 = 4
+    static let appGone: Int32 = 5
+    static let tooHot: Int32 = 6
+}
+
 func runLidGuard() -> Never {
     let dry = Env.dryRun
     guardStopRequested = 0
@@ -19,39 +27,59 @@ func runLidGuard() -> Never {
     var assertion: IOPMAssertionID = 0
 
     func finish(_ code: Int32) -> Never {
-        if !dry { RootDomain.shared.setLidSleepDisabled(false) }
+        if !dry {
+            RootDomain.shared.setLidSleepDisabled(false)
+            // The app may have died with the logo lit under a closed lid: never leave a frozen status.
+            if Lid.hardwareClosed(), let led = LogoLED() { led.write(0) }
+        }
         if assertion != 0 { IOPMAssertionRelease(assertion) }
         exit(code)
     }
+    /// To the app over stdout. A broken pipe means the app already gave up on this helper: stop.
+    func tell(_ line: String) -> Bool {
+        let bytes = Array((line + "\n").utf8)
+        return bytes.withUnsafeBufferPointer { write(STDOUT_FILENO, $0.baseAddress, $0.count) } == bytes.count
+    }
 
+    // A slow start (login storm, memory pressure) can outlast the app's patience: check before acting.
+    if guardStopRequested != 0 { exit(0) }
     if !dry {
         guard RootDomain.shared.setLidSleepDisabled(true) == KERN_SUCCESS else {
-            FileHandle.standardOutput.write(Data("refused\n".utf8))
-            exit(3)
+            _ = tell("refused")
+            finish(GuardExit.refused)
         }
         // Lid open and idle: stay awake too (the display may still sleep).
         IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
                                     IOPMAssertionLevel(kIOPMAssertionLevelOn),
                                     "Halo keeps the Mac awake while agents work" as CFString, &assertion)
     }
-    FileHandle.standardOutput.write(Data((dry ? "ready dry\n" : "ready\n").utf8))
+    if guardStopRequested != 0 || !tell(dry ? "ready dry" : "ready") { finish(GuardExit.appGone) }
 
     var lastAssert = Date().timeIntervalSince1970
     while true {
         if guardStopRequested != 0 { finish(0) }
         var p = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
         let r = poll(&p, 1, 1000)
+        var reassertNow = false
         if r > 0 {
             var byte: UInt8 = 0
-            if read(STDIN_FILENO, &byte, 1) <= 0 { finish(0) }  // lease closed
+            if read(STDIN_FILENO, &byte, 1) <= 0 { finish(0) }  // lease closed: Halo off, quit or gone
+            reassertNow = true                                  // the app asks after a wake or a lid change
         } else if r < 0 && errno != EINTR {
-            finish(4)
+            finish(GuardExit.leaseBroken)
         }
-        // Another tool (or an old helper finishing late) may have cleared it: take it back.
+        // A Mac kept awake under a closed lid must not cook in a bag, even if the app is stalled.
+        if !dry, ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue {
+            _ = tell("too hot")
+            finish(GuardExit.tooHot)
+        }
+        // Something else (--lid-check, another tool) may have cleared the override. Setting a bit that is
+        // already set changes nothing, so re-assert unconditionally instead of trusting a flag that only
+        // reads true while the lid is closed.
         let now = Date().timeIntervalSince1970
-        if !dry, now - lastAssert >= 10 {
+        if !dry, reassertNow || now - lastAssert >= 10 {
             lastAssert = now
-            if RootDomain.shared.lidCausesSleep == true { RootDomain.shared.setLidSleepDisabled(true) }
+            RootDomain.shared.setLidSleepDisabled(true)
         }
     }
 }
@@ -152,8 +180,12 @@ final class LidAwake {
         reader.closeFile()
         helperDry = String(decoding: got, as: UTF8.self).hasPrefix("ready dry")
         guard String(decoding: got, as: UTF8.self).hasPrefix("ready") else {
-            input.fileHandleForWriting.closeFile()
-            if p.isRunning { p.terminate() }
+            // Too slow or refused. A late helper may still set the override after we gave up, so make
+            // sure it is gone and the override is cleared before telling the user Halo is off.
+            input.fileHandleForWriting.closeFile()   // its lease ends: a healthy helper resets and exits
+            for _ in 0..<20 where p.isRunning { usleep(50_000) }
+            if p.isRunning { kill(p.processIdentifier, SIGKILL); p.waitUntilExit() }
+            if !Env.dryRun { RootDomain.shared.setLidSleepDisabled(false) }
             problem = String(decoding: got, as: UTF8.self).hasPrefix("refused")
                 ? "macOS refused to keep the Mac awake with the lid closed."
                 : "The keep-awake helper did not start."
@@ -165,18 +197,33 @@ final class LidAwake {
         return true
     }
 
+    /// Asks the helper to re-assert the override now (after a wake or a lid change). Never blocks.
+    func nudge() {
+        guard let fd = lease?.fileDescriptor, isOn else { return }
+        let flags = fcntl(fd, F_GETFL)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        var byte: UInt8 = 0x72  // "r"
+        _ = write(fd, &byte, 1)
+    }
+
     private func helperExited(_ ended: Process) {
         guard ended === process, !stopping else { return }
         process = nil
         lease?.closeFile()
         lease = nil
+        if !Env.dryRun { RootDomain.shared.setLidSleepDisabled(false) }
+        if ended.terminationReason == .exit && ended.terminationStatus == GuardExit.tooHot {
+            let why = "the Mac got too hot (thermal pressure serious or critical)"
+            problem = nil
+            onGiveUp?(why)
+            return
+        }
         if !respawned {
             respawned = true
             if spawn() { return }
         }
-        if !Env.dryRun { RootDomain.shared.setLidSleepDisabled(false) }
-        let why = "The keep-awake helper stopped twice, so Halo turned off."
-        problem = why
+        let why = "the keep-awake helper stopped twice"
+        problem = nil
         onGiveUp?(why)
     }
 }

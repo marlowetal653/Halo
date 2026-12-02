@@ -30,6 +30,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var pollTimer: Timer?
     var signalSources: [DispatchSourceSignal] = []
     var shuttingDown = false
+    /// Held while Halo is on: App Nap must not throttle the safety checks or the logo animation.
+    var activity: NSObjectProtocol?
 
     lazy var iconOn: NSImage? = Self.icon("MenuBarIcon", fallback: "circle.circle")
     lazy var iconOff: NSImage? = Self.icon("MenuBarIconOff", fallback: "circle.dashed")
@@ -42,7 +44,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         logo.cap = { [weak self] in self?.settings.cap(at: Date()) ?? 1 }
         awake.onGiveUp = { [weak self] why in
             guard let self else { return }
-            self.safetyNote = why
+            self.safetyNote = "Halo turned off: \(why)."
+            Env.simLog(["event": "safetyOff", "reason": why])
             self.turnOff(remember: true)
         }
     }
@@ -84,6 +87,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.didWake() }
         }
+        // React to heat at once instead of at the next periodic check.
+        NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil,
+                                               queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.safetyCheck(now: Date().timeIntervalSince1970, force: true) }
+        }
 
         lidWasClosed = Lid.closed()
         if lidWasClosed { closedSince = Date().timeIntervalSince1970 }
@@ -107,6 +115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         shuttingDown = true
         logo.shutdown()
         awake.disable()
+        holdActivity(false)
         if let led = logo.output as? FakeLogoLED { Env.simLog(["event": "shutdown", "led": led.level]) }
     }
 
@@ -120,6 +129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             sleepNote = nil
             ackAt = Date().timeIntervalSince1970
             logo.setActive(settings.logoEnabled)
+            holdActivity(true)
         } else {
             settings.haloOn = false
             safetyNote = awake.problem
@@ -129,10 +139,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// `remember`: the choice is saved (manual off, safety off). Quitting does not use this.
     func turnOff(remember: Bool) {
+        // Turning off also ends a running test-pattern demo: "off" must mean normal sleep, now.
+        demoEnd?.cancel()
+        demoEnd = nil
+        logo.stopDemo()
+        demoKeptAwake = false
         logo.setActive(false)
-        if !demoKeptAwake { awake.disable() }
+        awake.disable()
+        holdActivity(false)
         if remember { settings.haloOn = false }
         updateIcon()
+    }
+
+    func holdActivity(_ on: Bool) {
+        if on, activity == nil {
+            activity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+                reason: "Halo watches battery, heat and agents, and drives the lid logo")
+        } else if !on, let a = activity {
+            ProcessInfo.processInfo.endActivity(a)
+            activity = nil
+        }
+    }
+
+    /// Battery and heat: Halo turns itself off rather than drain or overheat a Mac under a closed lid.
+    func safetyCheck(now: Double, force: Bool = false) {
+        guard awake.isOn, !demoKeptAwake, force || now - lastSafetyCheck >= (Env.dryRun ? 0 : 10) else { return }
+        lastSafetyCheck = now
+        awake.verify()
+        if let why = Safety.stopReason(battery: battery ?? Battery.read(), autoOffPercent: settings.batteryAutoOff,
+                                       thermal: ProcessInfo.processInfo.thermalState) {
+            safetyNote = "Halo turned off: \(why)."
+            Env.simLog(["event": "safetyOff", "reason": why])
+            turnOff(remember: true)
+        }
     }
 
     @objc func toggle() {
@@ -140,6 +180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func didWake() {
+        awake.nudge()
         guard let s = sleptAt else { return }
         sleptAt = nil
         let mins = max(1, Int(Date().timeIntervalSince(s) / 60))
@@ -158,6 +199,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if closed != lidWasClosed {
             lidWasClosed = closed
             if closed { closedSince = now } else { closedSince = nil; ackAt = now }
+            awake.nudge()   // re-assert the override at every lid change, in case something cleared it
         }
         if now - lastRotate > 3600 { lastRotate = now; EventLog.rotate() }
         events.refresh(now: now)
@@ -166,16 +208,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hookSessions = HookFold.fold(events.events)
         battery = Battery.read()
 
-        if awake.isOn && !demoKeptAwake && now - lastSafetyCheck >= (Env.dryRun ? 0 : 10) {
-            lastSafetyCheck = now
-            awake.verify()
-            if let why = Safety.stopReason(battery: battery, autoOffPercent: settings.batteryAutoOff,
-                                           thermal: ProcessInfo.processInfo.thermalState) {
-                safetyNote = "Halo turned off: \(why)."
-                Env.simLog(["event": "safetyOff", "reason": why])
-                turnOff(remember: true)
-            }
-        }
+        safetyCheck(now: now)
 
         var i = StatusInputs()
         i.registry = registry
@@ -195,10 +228,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if simulateSeconds != nil { simulationStep(now: now, pattern: pattern) }
     }
 
+    /// Halo itself is on (a helper kept only for the test patterns does not count).
+    var haloIsOn: Bool { awake.isOn && !demoKeptAwake }
+
     func updateIcon() {
         guard let b = statusItem.button else { return }
-        b.image = awake.isOn ? iconOn : iconOff
-        b.toolTip = awake.isOn ? "Halo is on — \(result.status.label)" : "Halo is off"
+        b.image = haloIsOn ? iconOn : iconOff
+        b.toolTip = haloIsOn ? "Halo is on — \(result.status.label)"
+            : (demoKeptAwake ? "Halo test patterns — the Mac stays awake until they end" : "Halo is off")
     }
 
     // MARK: Hooks
@@ -207,10 +244,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var codexHooks: HookTarget { .codex() }
 
     func checkHooksAtLaunch() {
-        // Older Halo hook set, or Halo moved: you already agreed, refresh quietly.
-        if HookInstaller.state(claudeHooks) == .partial { try? HookInstaller.install(claudeHooks) }
-        if HookInstaller.state(codexHooks) == .partial { try? HookInstaller.install(codexHooks) }
-        guard !settings.hooksAsked, HookInstaller.state(claudeHooks) == .absent else { return }
+        // An earlier Halo hook set, or Halo moved: you already agreed, refresh quietly. Hooks you removed
+        // yourself ("partial") are never re-added silently: the menu offers a repair instead.
+        if HookInstaller.state(claudeHooks) == .outdated { _ = install(claudeHooks, quiet: true) }
+        if HookInstaller.state(codexHooks) == .outdated { _ = install(codexHooks, quiet: true) }
+        // Only ask people who use Claude Code (its folder exists), and only once.
+        guard !settings.hooksAsked, FileManager.default.fileExists(atPath: Env.claudeDir.path),
+              HookInstaller.state(claudeHooks) == .absent else { return }
         settings.hooksAsked = true
         DispatchQueue.main.async { self.askForClaudeHooks() }
     }
@@ -220,28 +260,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         a.messageText = "Let Halo see your Claude Code agents?"
         a.informativeText = """
         Halo reads Claude Code's session list to know when an agent works or waits for you. \
-        To also catch API errors, it adds a few hooks to \(Self.tilde(claudeHooks.file.path)) \
+        To also catch API errors and questions, it adds a few hooks to \(Self.tilde(claudeHooks.file.path)) \
         (your own hooks are kept and a backup is made).
 
-        The hooks record only event names and session ids in ~/.halo. Never your prompts or code.
+        The hooks record event names, session ids, times, error codes and the project folder in ~/.halo. \
+        Never your prompts, messages or code.
+
+        You can add or remove them later in Settings.
         """
         a.addButton(withTitle: "Add Hooks")
-        a.addButton(withTitle: "Not Now")
+        a.addButton(withTitle: "Don't Add")
         NSApp.activate(ignoringOtherApps: true)
-        if a.runModal() == .alertFirstButtonReturn { install(claudeHooks) }
+        if a.runModal() == .alertFirstButtonReturn { _ = install(claudeHooks) }
     }
 
-    func install(_ t: HookTarget) {
-        do { try HookInstaller.install(t) } catch { alert("Could not change \(Self.tilde(t.file.path))", "The file is not valid JSON. Fix it, then try again.") }
+    /// Returns true when the hooks are in place. Every failure says what really went wrong.
+    @discardableResult
+    func install(_ t: HookTarget, quiet: Bool = false) -> Bool {
+        do {
+            try HookInstaller.install(t)
+            return true
+        } catch {
+            if !quiet { alert("Could not change \(Self.tilde(t.file.path))", error.localizedDescription) }
+            return false
+        }
+    }
+
+    func uninstall(_ t: HookTarget) {
+        do { try HookInstaller.uninstall(t) }
+        catch { alert("Could not remove the \(t.name) hooks from \(Self.tilde(t.file.path))", error.localizedDescription) }
     }
 
     @objc func installClaudeHooks() { install(claudeHooks) }
-    @objc func removeClaudeHooks() { try? HookInstaller.uninstall(claudeHooks) }
+    @objc func removeClaudeHooks() { uninstall(claudeHooks) }
     @objc func installCodexHooks() {
-        install(codexHooks)
+        guard install(codexHooks) else { return }
         alert("Codex hooks added", "Open Codex and trust them with /hooks (Settings → Hooks in the Codex app). Codex skips new hooks until you do.")
     }
-    @objc func removeCodexHooks() { try? HookInstaller.uninstall(codexHooks) }
+    @objc func removeCodexHooks() { uninstall(codexHooks) }
 
     // MARK: Test patterns
 
@@ -250,13 +306,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard awake.enable() else { alert("Could not keep the Mac awake", awake.problem ?? ""); return }
             demoKeptAwake = true
         }
+        holdActivity(true)
         logo.startDemo(seconds: 90)
         demoEnd?.cancel()
         let end = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.logo.stopDemo()
-                if self.demoKeptAwake { self.demoKeptAwake = false; if !self.settings.haloOn { self.awake.disable() } }
+                if self.demoKeptAwake {
+                    self.demoKeptAwake = false
+                    if !self.settings.haloOn { self.awake.disable(); self.holdActivity(false) }
+                }
                 self.updateIcon()
             }
         }
@@ -269,8 +329,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        let on = awake.isOn && !demoKeptAwake
-        menu.addItem(info(on ? "Halo is on — the Mac stays awake with the lid closed" : "Halo is off — normal sleep"))
+        let on = haloIsOn
+        if demoKeptAwake {
+            let left = max(0, Int((logo.demoUntil ?? 0) - Date().timeIntervalSince1970))
+            menu.addItem(info("Test patterns — the Mac stays awake for \(left) s more"))
+        } else {
+            menu.addItem(info(on ? "Halo is on — the Mac stays awake with the lid closed" : "Halo is off — normal sleep"))
+        }
         menu.addItem(action(on ? "Turn Halo Off" : "Turn Halo On", #selector(toggle), key: "t"))
         for note in [awake.problem, safetyNote, sleepNote].compactMap({ $0 }) { menu.addItem(info("⚠︎ " + note)) }
         if on, settings.batteryAutoOff > 0 {
@@ -348,10 +413,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(info("\(t.name) hooks: installed ✓"))
             menu.addItem(action("   Remove \(t.name) Hooks", remove))
         case .unreadable:
-            menu.addItem(info("\(t.name) hooks: \(Self.tilde(t.file.path)) is not valid JSON"))
-        case .absent, .partial:
+            menu.addItem(info("\(t.name) hooks: \(Self.tilde(t.file.path)) cannot be read as JSON"))
+        case .partial:
+            menu.addItem(info("\(t.name) hooks: incomplete (some were removed)"))
+            menu.addItem(action("   Repair \(t.name) Hooks", add))
+            menu.addItem(action("   Remove \(t.name) Hooks", remove))
+        case .outdated:
+            menu.addItem(action("Update \(t.name) Hooks", add))
+        case .absent:
             menu.addItem(action("Add \(t.name) Hooks…", add))
         }
+        menu.addItem(info("   Folder: \(Self.tilde(t.file.deletingLastPathComponent().path))"))
         if t.agent == "codex" { menu.addItem(info("   Trust them in Codex with /hooks (untested)")) }
     }
 

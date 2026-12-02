@@ -1,6 +1,7 @@
 import Foundation
 import IOKit
 import IOKit.pwr_mgt
+import os
 
 // MARK: - The light language
 //
@@ -221,6 +222,14 @@ final class LogoLight {
     private var lastWriteAt: Double = 0
     private var timer: Timer?
     private var timerInterval: Double = 0
+    /// Once a minute while the lid is closed: frames, the largest gap between frames, writes, reclaims and
+    /// failures, in the system log (`log show --predicate 'subsystem == "app.halo.Halo"' --info`).
+    private var statsSince: Double?
+    private var statsFrames = 0
+    private var statsMaxGap: Double = 0
+    private var statsLastFrame: Double?
+    private var statsBase = (writes: 0, reclaims: 0, failures: 0)
+    private static let log = Logger(subsystem: "app.halo.Halo", category: "logo")
 
     /// macOS fades its logo out and keeps switching the LED off for ~9 s after the lid closes
     /// (measured on Mac17,10, macOS 27.2): wait it out instead of flickering against it.
@@ -286,6 +295,7 @@ final class LogoLight {
             return
         }
         if closedAt == nil { closedAt = now; enter(.settling, now) }
+        recordFrame(now)
         let reading = out.read()
 
         // macOS switched it off behind our back: count it and write again at once.
@@ -342,6 +352,11 @@ final class LogoLight {
     /// Lid opened, Halo off, or quitting. If we lit the LED, switch it off: the real LED refuses
     /// when the physical lid is open, and macOS then takes it back by itself.
     private func release() {
+        if let closed = closedAt {
+            Self.log.info("logo handed back to macOS after \(Int(self.clock() - closed), privacy: .public)s lid closed, writes=\(self.writes, privacy: .public) reclaims=\(self.reclaims, privacy: .public) failures=\(self.failures, privacy: .public)")
+        }
+        statsSince = nil
+        statsLastFrame = nil
         timer?.invalidate()
         timer = nil
         timerInterval = 0
@@ -349,6 +364,28 @@ final class LogoLight {
         lastLevel = nil
         closedAt = nil
         phase = .released
+    }
+
+    private func recordFrame(_ now: Double) {
+        if let last = statsLastFrame { statsMaxGap = max(statsMaxGap, now - last) }
+        statsLastFrame = now
+        statsFrames += 1
+        guard let since = statsSince else {
+            statsSince = now
+            statsBase = (writes, reclaims, failures)
+            return
+        }
+        guard now - since >= 60 else { return }
+        Self.log.info("""
+            lid closed \(Int(now - (self.closedAt ?? now)), privacy: .public)s phase=\(self.phase.rawValue, privacy: .public) \
+            pattern=\(self.pattern.rawValue, privacy: .public) frames=\(self.statsFrames, privacy: .public) \
+            maxGap=\(String(format: "%.3f", self.statsMaxGap), privacy: .public)s writes=\(self.writes - self.statsBase.writes, privacy: .public) \
+            reclaims=\(self.reclaims - self.statsBase.reclaims, privacy: .public) failures=\(self.failures - self.statsBase.failures, privacy: .public)
+            """)
+        statsSince = now
+        statsFrames = 0
+        statsMaxGap = 0
+        statsBase = (writes, reclaims, failures)
     }
 
     private func schedule(_ interval: Double) {

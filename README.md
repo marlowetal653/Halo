@@ -37,7 +37,7 @@ Quiet hours (default 23:00 to 07:00) cap the logo at 30%. Brightness can be set 
 
 ## Install
 
-Requirements: an Apple silicon Mac, macOS 13 or newer, and the Xcode command-line tools (`xcode-select --install`).
+Requirements: an Apple silicon Mac with macOS 13 or newer to run it. To build it: the Xcode command-line tools 15.3 or newer (Swift 5.10+; `xcode-select --install`, check with `swiftc --version`).
 
 ```bash
 git clone <this repository> Halo
@@ -52,17 +52,18 @@ On first launch Halo asks whether it may add a few hooks to Claude Code (see bel
 
 ## Permissions and what Halo changes
 
-- **Lid sleep:** Halo uses the lid-sleep override from Apple's power-management interface (`kPMSetClamshellSleepState`, no admin rights). It lives in a small helper process holding a "lease" from the app: when you turn Halo off, quit it, or the app crashes, the helper restores normal lid sleep. If the helper itself dies, the app restores it. At launch, while off, Halo clears any leftover.
+- **Lid sleep:** Halo uses the lid-sleep override from Apple's power-management interface (`kPMSetClamshellSleepState`, no admin rights). It lives in a small helper process holding a "lease" from the app: when you turn Halo off, quit it, or the app crashes, the helper restores normal lid sleep (and switches the logo off). If the helper dies, the app starts it again once; if it dies again, Halo restores lid sleep and turns off. At launch, while off, Halo clears any leftover. If you ever need to restore lid sleep by hand, see [Recovery](#recovery).
 - **Idle sleep:** while on, Halo also prevents idle system sleep (the display can still sleep).
-- **Claude Code hooks** (optional, asked once): entries in `~/.claude/settings.json` for `UserPromptSubmit`, `PreToolUse` (only for `AskUserQuestion`), `Notification`, `Stop`, `StopFailure` and `SessionEnd`. Your own hooks are kept, a one-time backup is written next to the file (`settings.json.halo-backup`), a symlinked file stays a symlink, and a file that is not valid JSON is never touched. Remove them from **Settings → Remove Claude Code Hooks**.
-- **Codex hooks** (optional, from Settings): entries in `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`) for `UserPromptSubmit`, `PermissionRequest`, `PostToolUse`, `Stop`, `SessionEnd` and `Interrupt`. Codex runs new hooks only after you trust them with `/hooks`. *Codex support is untested: it is built from the Codex documentation, not tried against a real Codex install yet.*
+- **Claude Code hooks** (optional, asked once): entries in `~/.claude/settings.json` for `UserPromptSubmit`, `PreToolUse` (only for `AskUserQuestion`), `PostToolUse`, `Notification`, `Stop`, `StopFailure` and `SessionEnd`. Your own hooks are kept, a one-time backup is written next to the file (`settings.json.halo-backup`), a symlinked file stays a symlink, and a file that is not valid JSON is never touched. Remove them from **Settings → Remove Claude Code Hooks**. A newer Halo updates the set it installed itself; if you remove some of its hooks by hand, it does not add them back silently (Settings offers **Repair**).
+- **Codex hooks** (optional, from Settings): entries in `~/.codex/hooks.json` for `UserPromptSubmit`, `PermissionRequest`, `PostToolUse`, `Stop`, `SessionEnd` and `Interrupt`. Codex runs new hooks only after you trust them with `/hooks`. *Codex support is untested: it is built from the Codex documentation, not tried against a real Codex install yet.*
 - **Open at Login** is available in Settings.
+- **Custom folders:** Halo uses `~/.claude` and `~/.codex`, or `CLAUDE_CONFIG_DIR` / `CODEX_HOME` when they are visible to apps. A variable exported only in your shell profile is not visible to an app opened from the Dock or at login: set it with `launchctl setenv` too. Settings shows the folder Halo uses.
 
 ## Safety
 
 A Mac kept awake under a closed lid keeps using its battery and making heat.
 
-- Halo turns itself off on battery below 15% (choose 10%, 15%, 20% or never), and when macOS reports serious or critical thermal pressure.
+- Halo turns itself off on battery below 15% (choose 10%, 15%, 20% or never), and when macOS reports serious or critical thermal pressure. The helper checks the heat every second on its own too, so this works even if the app stalls.
 - If the Mac sleeps anyway while Halo is on, the menu says when, for how long and why.
 - **Do not put the Mac in a bag while Halo is on.**
 
@@ -70,14 +71,14 @@ A Mac kept awake under a closed lid keeps using its battery and making heat.
 
 Everything stays on your Mac. No network, no telemetry.
 Halo reads Claude Code's own session list (`~/.claude/sessions`), which says whether each session is busy, waiting or idle.
-The hooks append to `~/.halo/events.jsonl` (private, mode 600, last 24 hours kept) only: time, agent, event name, session id, notification type, the error code of a failed turn, the tool name when it is `AskUserQuestion`, and the working folder. **Never prompts, messages, code, tool input or output.**
+The hooks append to `~/.halo/events.jsonl` (private, mode 600). At 5 MB it is renamed to `events.1.jsonl`, replacing the older one, so at most about 10 MB stays on disk; hooks keep logging while Halo is not running. Halo itself only uses the last 24 hours. Each line holds only: time, agent, event name, session id, notification type, the error code of a failed turn, the tool name when it is `AskUserQuestion`, and the working folder. **Never prompts, messages, code, tool input or output.**
 
 ## Supported hardware
 
-- **Lid-closed awake:** any Apple silicon MacBook.
+- **Lid-closed awake:** expected to work on any Apple silicon MacBook; tested on `Mac17,10` only.
 - **Logo status light:** MacBook Pro with PROLED XDR display (lit Apple logo). Tested on a 16-inch M5 Max (`Mac17,10`) with macOS 27.2. On other Macs the logo options are hidden.
 
-What has been verified on real hardware so far: the logo animates with the lid closed with no write failures; macOS keeps switching its logo off for about 9 s after the lid closes, so Halo waits about 10 s before taking over; the no-password lid override kept a Mac on battery awake through a 40-second lid-closed test (without it, the same Mac went to sleep). Longer sessions are expected to behave the same but are not yet verified.
+What has been verified on real hardware so far, with a test tool that uses the same IOKit calls as Halo: the logo animates with the lid closed with no write failures; macOS keeps switching its logo off for about 9 s after the lid closes, so Halo waits about 10 s before taking over; the no-password lid override kept a Mac on battery awake through a 40-second lid-closed test (without it, the same Mac went to sleep). Longer sessions with the installed app are expected to behave the same but are not yet verified.
 
 ## How it works
 
@@ -97,7 +98,24 @@ swift scripts/make_icons.swift      # redraws Resources/AppIcon.icns and the men
 ```
 
 The self-test and the simulation never touch your `~/.claude`, `~/.codex`, `~/.halo` or preferences, never drive the real LED and never use the real lid-sleep override.
-`--lid-check` and `--logo-test` do use the real hardware (no admin rights; everything is restored when they end).
+`--lid-check` and `--logo-test` do use the real hardware (no admin rights; everything is restored when they end). They, and `--lid-reset`, refuse to run while the Halo menu-bar app is running, because they reset the override it holds.
+
+## Recovery
+
+If the Mac ever stops sleeping when you close the lid and Halo is not running, quit Halo if needed, then run:
+
+```bash
+/Applications/Halo.app/Contents/MacOS/Halo --lid-reset
+```
+
+A restart also clears the override.
+
+## Uninstall
+
+1. In Halo's Settings, remove the Claude Code and Codex hooks, and turn off Open at Login.
+2. Quit Halo.
+3. Delete `/Applications/Halo.app` and `~/.halo`.
+4. Optionally delete the backups `~/.claude/settings.json.halo-backup` and `~/.codex/hooks.json.halo-backup`, and run `defaults delete app.halo.Halo`.
 
 ## Credits
 

@@ -165,6 +165,13 @@ func runSelfTest() -> Never {
     let fresh = EventLog(url: rot)
     fresh.refresh(now: tNow); fresh.refresh(now: tNow)
     ok("event log: a new reader starts with the renamed file", fresh.events.map { $0.sid } == ["before", "late", "after"])
+    let hookSide = tmp.appendingPathComponent("hookside/events.jsonl")
+    try? fm.createDirectory(at: hookSide.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try? Data(repeating: 0x0A, count: Int(EventLog.maxBytes) + 10).write(to: hookSide)
+    HookMode.append(logRecord("fresh", tNow), to: hookSide)
+    let hookSideNow = (try? String(contentsOf: hookSide, encoding: .utf8)) ?? ""
+    ok("event log: hooks rotate a full log themselves (stays small while Halo is not running)",
+       hookSideNow.contains("fresh") && hookSideNow.count < 1000 && fm.fileExists(atPath: EventLog.previous(of: hookSide).path))
     let missingLog = EventLog(url: tmp.appendingPathComponent("rotation/missing.jsonl"))
     missingLog.refresh(now: tNow); missingLog.refresh(now: tNow)
     ok("event log: no log yet → empty, no error", missingLog.events.isEmpty)
@@ -179,7 +186,13 @@ func runSelfTest() -> Never {
     seq.append(E(110, "PreToolUse", tool: "AskUserQuestion"))
     ok("hooks: AskUserQuestion → waiting", fold(seq)?.state == .waiting)
     seq.append(E(120, "Notification", nt: "idle_prompt"))
-    ok("hooks: idle_prompt is neither work nor a change", fold(seq)?.state == .waiting && fold(seq)?.lastWork == 110)
+    ok("hooks: idle_prompt is not work and never clears a pending question", fold(seq)?.state == .waiting && fold(seq)?.lastWork == 110)
+    ok("hooks: idle_prompt after an interrupted turn → idle (no Stop came)",
+       fold([E(100, "UserPromptSubmit"), E(170, "Notification", nt: "idle_prompt")])?.state == .idle)
+    ok("hooks: answered question → working again",
+       fold([E(100, "UserPromptSubmit"), E(110, "PreToolUse", tool: "AskUserQuestion"), E(130, "PostToolUse", tool: "AskUserQuestion")])?.state == .working)
+    let oneShot = fold([E(100, "UserPromptSubmit"), E(110, "StopFailure", err: "rate_limit"), E(111, "SessionEnd")])
+    ok("hooks: SessionEnd right after an API error keeps the error", oneShot?.state == .ended && oneShot?.failedAt == 110 && oneShot?.failure == "rate_limit")
     seq.append(E(130, "Stop"))
     seq.append(E(140, "UserPromptSubmit"))
     seq.append(E(150, "Notification", nt: "permission_prompt"))
@@ -209,7 +222,7 @@ func runSelfTest() -> Never {
     try? Data(#"{"pid":222,"sessionId":"s2","status":"busy","statusUpdatedAt":2000000,"cwd":"/p/api"}"#.utf8).write(to: reg.appendingPathComponent("222.json"))
     try? Data("{broken".utf8).write(to: reg.appendingPathComponent("333.json"))
     try? Data(#"{"pid":444}"#.utf8).write(to: reg.appendingPathComponent("444.json"))
-    let read = ClaudeRegistry.read(dir: reg, alive: { $0 == 111 })
+    let read = ClaudeRegistry.read(dir: reg, alive: { pid, _ in pid == 111 })
     ok("registry: reads sessions, skips broken files", read.count == 2 && read[0].sessionId == "s1" && read[0].waitingFor == "permission"
        && read[0].statusSince == 1000 && read[0].alive && !read[1].alive && read[1].label == "api" && read[0].label == "Fix login")
 
@@ -288,6 +301,26 @@ func runSelfTest() -> Never {
     i14.hooks = [HookSession(agent: "codex", sid: "c", state: .waiting, stateSince: T0 - 100, lastEvent: T0 - 100)]
     ok("status: escalation counts from the oldest wait", S(i14).waitingSince == T0 - 900)
 
+    // Review fixes: reused pids, panels you opened, several records for one conversation.
+    let myStart = ProcessCheck.startTime(getpid()) ?? 0
+    ok("registry: kernel start time of this process is sane", myStart > Date().timeIntervalSince1970 - 3600 && myStart <= Date().timeIntervalSince1970)
+    ok("registry: a process started after the file was written is a reused pid", ProcessCheck.isReused(processStart: 2000, fileStartedAt: 1000))
+    ok("registry: the writer started just before its file → same process", !ProcessCheck.isReused(processStart: 998.5, fileStartedAt: 1000))
+    ok("registry: no startedAt in the file → no verdict", !ProcessCheck.isReused(processStart: 2000, fileStartedAt: 0))
+    var iDialog = base
+    iDialog.registry = [R("p", "waiting", since: T0 - 120, waitingFor: "dialog open")]
+    ok("status: a panel you opened (dialog open) is not 'needs you'", S(iDialog).status != .needsYou && S(iDialog).rows.first?.state == "dialog open")
+    iDialog.hooks = [HookSession(agent: "claude", sid: "p", state: .idle, stateSince: T0 - 130, lastEvent: T0 - 110, lastNotice: T0 - 110)]
+    ok("status: dialog open plus a notification asking for you → needs you", S(iDialog).status == .needsYou)
+    var twin = Tracker()
+    let alive1 = RegistrySession(pid: 10, sessionId: "same", status: "busy", waitingFor: nil, statusSince: 0, name: "", cwd: "", alive: true)
+    let bg = RegistrySession(pid: 11, sessionId: "same", status: "busy", waitingFor: nil, statusSince: 0, name: "", cwd: "", alive: true)
+    twin.observe([alive1, bg], now: 100)
+    let bgDead = RegistrySession(pid: 11, sessionId: "same", status: "busy", waitingFor: nil, statusSince: 0, name: "", cwd: "", alive: false)
+    twin.observe([alive1, bgDead], now: 110)
+    twin.observe([alive1, bgDead], now: 120)
+    ok("tracker: a dead record next to a live one of the same conversation is not a death", twin.diedAt.isEmpty)
+
     // MARK: Hook installers
     let claudeSettings = Env.claudeDir.appendingPathComponent("settings.json")
     let dot = tmp.appendingPathComponent("linked-config/claude-settings.json")
@@ -318,7 +351,22 @@ func runSelfTest() -> Never {
     ok("installer: backup made once, never overwritten", firstBackup != nil && (try? Data(contentsOf: backup)) == firstBackup
        && String(decoding: firstBackup ?? Data(), as: UTF8.self).contains("say done"))
     let moved = HookTarget.claude(binary: "/Users/x/Applications/Halo.app/Contents/MacOS/Halo")
-    ok("installer: Halo moved → partial (refreshed quietly at launch)", HookInstaller.state(moved) == .partial)
+    ok("installer: Halo moved → outdated (refreshed quietly at launch)", HookInstaller.state(moved) == .outdated)
+    // Upgrades are quiet only for sets Halo itself installed; hooks you removed are never re-added silently.
+    let upFile = tmp.appendingPathComponent("upgrade/settings.json")
+    let cur = HookTarget.claude(binary: fakeBin)
+    let v010 = HookTarget(name: cur.name, agent: "claude", file: upFile,
+                          specs: cur.specs.filter { $0.event != "PostToolUse" }, binary: fakeBin)
+    let curHere = HookTarget(name: cur.name, agent: "claude", file: upFile, specs: cur.specs, binary: fakeBin)
+    try? HookInstaller.install(v010)
+    ok("installer: the 0.1.0 hook set → outdated (updated quietly)", HookInstaller.state(curHere) == .outdated)
+    try? HookInstaller.install(curHere)
+    ok("installer: update adds PostToolUse", HookInstaller.state(curHere) == .installed)
+    if var doc = json(upFile), var hooks = doc["hooks"] as? [String: Any] {
+        hooks["StopFailure"] = nil; doc["hooks"] = hooks
+        try? JSONSerialization.data(withJSONObject: doc).write(to: upFile)
+    }
+    ok("installer: a hook you removed by hand → partial (repair offered, never re-added silently)", HookInstaller.state(curHere) == .partial)
     try? HookInstaller.install(moved)
     let cmds = ((json(dot)?["hooks"] as? [String: Any]) ?? [:]).values.flatMap { (($0 as? [[String: Any]]) ?? []).flatMap { (($0["hooks"] as? [[String: Any]]) ?? []).compactMap { $0["command"] as? String } } }
     ok("installer: upgrade replaces old entries", HookInstaller.state(moved) == .installed && !cmds.contains { $0.contains("/Applications/Halo.app/") && !$0.contains("/Users/x/") })

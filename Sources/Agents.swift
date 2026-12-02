@@ -16,6 +16,8 @@ struct RegistrySession: Equatable {
     let name: String
     let cwd: String
     let alive: Bool
+    /// When Claude Code wrote this session's file (s): used to tell a reused pid from the real process.
+    var startedAt: Double = 0
 
     var label: String {
         if !name.isEmpty { return name }
@@ -32,19 +34,38 @@ enum ProcessCheck {
         return String(cString: buf)
     }
 
-    /// Alive and really Claude Code (not a reused pid). In a simulation any live process counts.
-    static func isClaude(_ pid: Int32) -> Bool {
+    /// When the process started (s since 1970), from the kernel.
+    static func startTime(_ pid: Int32) -> Double? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        return Double(info.pbi_start_tvsec) + Double(info.pbi_start_tvusec) / 1_000_000
+    }
+
+    /// Alive and really the Claude Code process that wrote the registry file. A crashed session leaves its
+    /// file behind, and its pid can later belong to another program (an MCP server running node, say):
+    /// that process started after the file was written, so it is not the session.
+    static func isClaude(_ pid: Int32, startedAt: Double) -> Bool {
         guard exists(pid) else { return false }
         if Env.dryRun { return true }
-        guard let p = path(pid)?.lowercased() else { return true }  // unreadable: trust the registry
-        return p.contains("claude") || p.hasSuffix("/node") || p.hasSuffix("/bun")
+        guard let p = path(pid)?.lowercased(),
+              p.contains("claude") || p.hasSuffix("/node") || p.hasSuffix("/bun") else { return false }
+        if let began = startTime(pid), isReused(processStart: began, fileStartedAt: startedAt) { return false }
+        return true
+    }
+
+    /// The file was written by a process that started before it (a second or two). A process that started
+    /// clearly after the file was written cannot be the one that wrote it.
+    static func isReused(processStart: Double, fileStartedAt: Double) -> Bool {
+        fileStartedAt > 0 && processStart > fileStartedAt + 5
     }
 }
 
 enum ClaudeRegistry {
     static var dir: URL { Env.claudeDir.appendingPathComponent("sessions", isDirectory: true) }
 
-    static func read(dir: URL = ClaudeRegistry.dir, alive: (Int32) -> Bool = ProcessCheck.isClaude) -> [RegistrySession] {
+    static func read(dir: URL = ClaudeRegistry.dir,
+                     alive: (Int32, Double) -> Bool = ProcessCheck.isClaude(_:startedAt:)) -> [RegistrySession] {
         let files = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
         return files.filter { $0.hasSuffix(".json") }.compactMap { f in
             guard let data = FileManager.default.contents(atPath: dir.appendingPathComponent(f).path),
@@ -52,10 +73,11 @@ enum ClaudeRegistry {
                   let pid = (j["pid"] as? NSNumber)?.int32Value,
                   let sid = j["sessionId"] as? String, !sid.isEmpty else { return nil }
             let since = (j["statusUpdatedAt"] as? NSNumber)?.doubleValue ?? (j["updatedAt"] as? NSNumber)?.doubleValue ?? 0
+            let startedAt = ((j["startedAt"] as? NSNumber)?.doubleValue ?? 0) / 1000
             return RegistrySession(pid: pid, sessionId: sid, status: j["status"] as? String ?? "?",
                                    waitingFor: (j["waitingFor"] as? String).flatMap { $0.isEmpty ? nil : $0 },
                                    statusSince: since / 1000, name: j["name"] as? String ?? "",
-                                   cwd: j["cwd"] as? String ?? "", alive: alive(pid))
+                                   cwd: j["cwd"] as? String ?? "", alive: alive(pid, startedAt), startedAt: startedAt)
         }.sorted { $0.sessionId < $1.sessionId }
     }
 }
@@ -104,6 +126,14 @@ enum HookMode {
         var fd = openLog()
         if fd == -1 && errno == ENOENT { Env.ensureHome(); fd = openLog() }
         guard fd != -1 else { return }
+        // Hooks keep logging while Halo is not running: rotate here too, so the log stays small on disk.
+        var st = stat()
+        if fstat(fd, &st) == 0, st.st_size > EventLog.maxBytes {
+            close(fd)
+            EventLog.rotate(url: url)
+            fd = openLog()
+            guard fd != -1 else { return }
+        }
         defer { close(fd) }
         bytes.withUnsafeBufferPointer { _ = write(fd, $0.baseAddress, $0.count) }
     }
@@ -148,6 +178,8 @@ final class EventLog {
     private var pending = Data()   // bytes after the last newline (a hook still writing its line)
     private var started = false
     static let window: Double = 24 * 3600
+    /// Rotation size: at most about twice this on disk (events.jsonl + events.1.jsonl).
+    static let maxBytes: Int64 = 5_000_000
 
     init(url: URL = Env.events) { self.url = url }
     deinit { try? file?.close() }
@@ -211,9 +243,9 @@ final class EventLog {
 
     /// Past `maxBytes`, rename the log to events.1.jsonl (replacing an older one). Hooks that write
     /// during the rename still land in a file the reader drains.
-    static func rotate(url: URL = Env.events, maxBytes: UInt64 = 5_000_000) {
-        guard let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? UInt64,
-              size > maxBytes else { return }
+    static func rotate(url: URL = Env.events, maxBytes: Int64 = EventLog.maxBytes) {
+        var st = stat()
+        guard lstat(url.path, &st) == 0, st.st_size > maxBytes else { return }
         let previous = previous(of: url)
         try? FileManager.default.removeItem(at: previous)
         _ = rename(url.path, previous.path)
@@ -236,6 +268,8 @@ struct HookSession: Equatable {
     var failedAt: Double?
     var failure: String?
     var cwd: String?
+    /// Last notification that asks for you (anything but the idle reminder).
+    var lastNotice: Double?
 
     var key: String { agent + ":" + sid }
     var label: String {
@@ -263,8 +297,15 @@ enum HookFold {
             case "PermissionRequest":
                 go(.waiting); worked()          // Codex asks before running something
             case "Notification":
-                if e.nt == "permission_prompt" || e.nt == "elicitation_dialog" { go(.waiting) }
-                // idle_prompt and others: a reminder, not work
+                if e.nt == "idle_prompt" {
+                    // Sent once the prompt has sat idle for a while: no turn is running any more (also after
+                    // an Esc, which fires no Stop). A reminder, not work. A pending question or permission
+                    // stays "waiting": missing a real request is worse than a late "needs you".
+                    if s.state == .working { go(.idle) }
+                } else {
+                    if e.nt != nil { s.lastNotice = e.ts }
+                    if e.nt == "permission_prompt" || e.nt == "elicitation_dialog" { go(.waiting) }
+                }
             case "Stop":
                 go(.idle); worked()
             case "Interrupt":
@@ -274,7 +315,7 @@ enum HookFold {
                 s.failedAt = e.ts
                 s.failure = e.err ?? "API error"
             case "SessionEnd":
-                go(.ended); s.failedAt = nil; s.failure = nil
+                go(.ended)   // keeps an API error: a one-shot run that failed must not look "done"
             case "SessionStart":
                 if s.state == .ended { go(.idle) }
             default:
@@ -290,7 +331,7 @@ enum HookFold {
 // MARK: - What Halo remembers between polls (updated at every poll, lid open or closed)
 
 struct Tracker: Equatable {
-    /// Claude sessions seen alive (a leftover registry file of a session never seen alive is ignored).
+    /// Registry records ("pid:session") seen alive. A leftover file never seen alive is ignored.
     var seenAlive = Set<String>()
     /// Session → when Halo found it dead in the middle of a turn (busy or waiting, no clean exit).
     var diedAt: [String: Double] = [:]
@@ -301,13 +342,18 @@ struct Tracker: Equatable {
 
     mutating func observe(_ registry: [RegistrySession], now: Double) {
         var waitingNow = Set<String>()
+        // One conversation can have several records (a background job and an interactive session):
+        // a live record means the conversation is fine, whatever stale file sits next to it.
+        let liveSessions = Set(registry.filter { $0.alive }.map { $0.sessionId })
         for r in registry {
+            let record = "\(r.pid):\(r.sessionId)"
             if r.alive {
-                seenAlive.insert(r.sessionId)
+                seenAlive.insert(record)
                 diedAt[r.sessionId] = nil
                 if r.status == "busy" { busySeenAt = now }
                 if r.status == "waiting" { waitingNow.insert(r.sessionId); waitingSeen[r.sessionId] = waitingSeen[r.sessionId] ?? now }
-            } else if seenAlive.contains(r.sessionId), r.status == "busy" || r.status == "waiting" {
+            } else if seenAlive.contains(record), !liveSessions.contains(r.sessionId),
+                      r.status == "busy" || r.status == "waiting" {
                 diedAt[r.sessionId] = diedAt[r.sessionId] ?? now
             }
         }
@@ -364,8 +410,16 @@ enum StatusEngine {
         for r in i.registry where r.alive {
             switch r.status {
             case "waiting":
+                // "dialog open" is often a panel you opened yourself (/usage, /config): not a request,
+                // unless Claude Code also sent a notification asking for you since it opened.
+                let since = r.statusSince > 0 ? r.statusSince : (i.tracker.waitingSeen[r.sessionId] ?? i.now)
+                let asked = i.hooks.contains { $0.agent == "claude" && $0.sid == r.sessionId && ($0.lastNotice ?? 0) >= since - 2 }
+                if r.waitingFor == "dialog open" && !asked {
+                    rows.append(AgentRow(id: r.sessionId, label: r.label, state: "dialog open", attention: false))
+                    break
+                }
                 needsYou = true
-                waited(r.statusSince > 0 ? r.statusSince : (i.tracker.waitingSeen[r.sessionId] ?? i.now))
+                waited(since)
                 rows.append(AgentRow(id: r.sessionId, label: r.label, state: "needs you" + (r.waitingFor.map { " (\($0))" } ?? ""), attention: true))
             case "busy":
                 working = true

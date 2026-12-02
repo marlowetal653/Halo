@@ -16,16 +16,37 @@ enum Env {
     }
 
     static var userHome: URL { FileManager.default.homeDirectoryForCurrentUser }
+
+    /// Apps opened from the Dock or at login do not see variables exported in a shell profile, only
+    /// what `launchctl setenv` set. Read once, on first use (never in hook mode).
+    private static let launchdValues: [String: String] = {
+        var out: [String: String] = [:]
+        for key in ["CLAUDE_CONFIG_DIR", "CODEX_HOME"] {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            p.arguments = ["getenv", key]
+            let pipe = Pipe()
+            p.standardOutput = pipe
+            p.standardError = FileHandle.nullDevice
+            guard (try? p.run()) != nil else { continue }
+            p.waitUntilExit()
+            let v = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !v.isEmpty { out[key] = v }
+        }
+        return out
+    }()
+    private static func agentFolder(_ key: String) -> URL? { folder(get(key)) ?? folder(launchdValues[key]) }
     /// Halo's own data: the hook event log (and the simulation status log).
     static var home: URL { folder(get("HALO_HOME")) ?? userHome.appendingPathComponent(".halo", isDirectory: true) }
     static var events: URL { home.appendingPathComponent("events.jsonl") }
     /// Claude Code configuration folder (settings.json, sessions/).
     static var claudeDir: URL {
-        folder(get("HALO_CLAUDE_DIR")) ?? folder(get("CLAUDE_CONFIG_DIR")) ?? userHome.appendingPathComponent(".claude", isDirectory: true)
+        folder(get("HALO_CLAUDE_DIR")) ?? agentFolder("CLAUDE_CONFIG_DIR") ?? userHome.appendingPathComponent(".claude", isDirectory: true)
     }
     /// Codex configuration folder (hooks.json).
     static var codexHome: URL {
-        folder(get("HALO_CODEX_HOME")) ?? folder(get("CODEX_HOME")) ?? userHome.appendingPathComponent(".codex", isDirectory: true)
+        folder(get("HALO_CODEX_HOME")) ?? agentFolder("CODEX_HOME") ?? userHome.appendingPathComponent(".codex", isDirectory: true)
     }
 
     /// No real hardware side effects: the keep-awake helper only pretends, the real LED is never used.

@@ -30,12 +30,22 @@ struct HookTarget {
         HookTarget(name: "Claude Code", agent: "claude", file: Env.claudeDir.appendingPathComponent("settings.json"), specs: [
             HookSpec(event: "UserPromptSubmit", matcher: nil, timeout: 5),
             HookSpec(event: "PreToolUse", matcher: "AskUserQuestion", timeout: 5),
+            HookSpec(event: "PostToolUse", matcher: nil, timeout: 5),   // an answered prompt → working again
             HookSpec(event: "Notification", matcher: nil, timeout: 5),
             HookSpec(event: "Stop", matcher: nil, timeout: 5),
             HookSpec(event: "StopFailure", matcher: nil, timeout: 5),
             HookSpec(event: "SessionEnd", matcher: nil, timeout: 5),
         ], binary: binary)
     }
+
+    /// Hook sets earlier Halo versions installed, as "Event" or "Event:matcher". Finding exactly one of these
+    /// (or today's set with another app path) means Halo put them there and may refresh them quietly.
+    var earlierSets: [Set<String>] {
+        agent == "claude"
+            ? [["UserPromptSubmit", "PreToolUse:AskUserQuestion", "Notification", "Stop", "StopFailure", "SessionEnd"]]
+            : []
+    }
+    var currentSet: Set<String> { Set(specs.map { spec in spec.matcher.map { "\(spec.event):\($0)" } ?? spec.event }) }
 
     static func codex(binary: String = currentBinary) -> HookTarget {
         HookTarget(name: "Codex", agent: "codex", file: Env.codexHome.appendingPathComponent("hooks.json"), specs: [
@@ -49,10 +59,15 @@ struct HookTarget {
     }
 }
 
-enum HookInstallState: Equatable { case absent, partial, installed, unreadable }
+/// absent: no Halo hook. outdated: an earlier Halo set, or the app moved (refresh quietly).
+/// partial: some Halo hooks were removed by hand (offer a repair, never re-add silently).
+enum HookInstallState: Equatable { case absent, outdated, partial, installed, unreadable }
 
 enum HookInstaller {
-    struct Unreadable: Error {}
+    /// The file exists but is not a JSON object, or its "hooks" key has another shape: never touched.
+    struct Unreadable: LocalizedError {
+        var errorDescription: String? { "The file is not valid JSON, or its \"hooks\" entry has an unexpected shape. Fix it, then try again." }
+    }
 
     typealias Object = [String: Any]
 
@@ -61,16 +76,16 @@ enum HookInstaller {
         return c.contains("--hook \(agent)") && c.contains("Halo")
     }
 
-    /// [:] if the file is missing; nil if it exists but is not a JSON object.
-    private static func load(_ url: URL) -> Object? {
+    /// [:] if the file is missing; nil if it exists but is not a JSON object. Read errors are thrown.
+    private static func load(_ url: URL) throws -> Object? {
         guard FileManager.default.fileExists(atPath: url.path) else { return [:] }
-        guard let d = try? Data(contentsOf: url) else { return nil }
+        let d = try Data(contentsOf: url)
         if d.allSatisfy({ $0 == 0x20 || $0 == 0x0A || $0 == 0x0D || $0 == 0x09 }) { return [:] }
         return (try? JSONSerialization.jsonObject(with: d)) as? Object
     }
 
     static func state(_ t: HookTarget) -> HookInstallState {
-        guard let doc = load(t.file) else { return .unreadable }
+        guard let doc = try? load(t.file) else { return .unreadable }   // a read error or not JSON
         let hooks = doc["hooks"] as? Object ?? [:]
         let complete = t.specs.allSatisfy { spec in
             ((hooks[spec.event] as? [Object]) ?? []).contains { group in
@@ -79,17 +94,21 @@ enum HookInstaller {
             }
         }
         if complete { return .installed }
-        let anyOurs = hooks.values.contains { value in
-            ((value as? [Object]) ?? []).contains { (($0["hooks"] as? [Object]) ?? []).contains { isOurs($0, agent: t.agent) } }
+        var ours = Set<String>()
+        for (event, value) in hooks {
+            for group in (value as? [Object]) ?? [] where ((group["hooks"] as? [Object]) ?? []).contains(where: { isOurs($0, agent: t.agent) }) {
+                ours.insert((group["matcher"] as? String).map { "\(event):\($0)" } ?? event)
+            }
         }
-        return anyOurs ? .partial : .absent
+        if ours.isEmpty { return .absent }
+        return ours == t.currentSet || t.earlierSets.contains(ours) ? .outdated : .partial
     }
 
     static func install(_ t: HookTarget) throws { try rewrite(t, add: true) }
     static func uninstall(_ t: HookTarget) throws { try rewrite(t, add: false) }
 
     private static func rewrite(_ t: HookTarget, add: Bool) throws {
-        guard var doc = load(t.file) else { throw Unreadable() }
+        guard var doc = try load(t.file) else { throw Unreadable() }
         guard doc["hooks"] == nil || doc["hooks"] is Object else { throw Unreadable() }
         var hooks = doc["hooks"] as? Object ?? [:]
         // Drop every Halo entry (older versions included), keep yours untouched.
