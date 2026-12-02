@@ -249,7 +249,8 @@ final class LogoLight {
     private var timer: Timer?
     private var timerInterval: Double = 0
     /// Once a minute while the lid is closed: frames, the largest gap between frames, writes, reclaims and
-    /// failures, in the system log (`log show --predicate 'subsystem == "app.halo.Halo"' --info`).
+    /// failures, in the system log at notice level, so it is kept on disk
+    /// (`log show --predicate 'subsystem == "app.halo.Halo"' --last 1h`).
     private var statsSince: Double?
     private var statsFrames = 0
     private var statsMaxGap: Double = 0
@@ -403,7 +404,7 @@ final class LogoLight {
     /// when the physical lid is open, and macOS then takes it back by itself.
     private func release() {
         if let closed = closedAt {
-            Self.log.info("logo handed back to macOS after \(Int(self.clock() - closed), privacy: .public)s lid closed, writes=\(self.writes, privacy: .public) reclaims=\(self.reclaims, privacy: .public) failures=\(self.failures, privacy: .public)")
+            Self.log.notice("logo handed back to macOS after \(Int(self.clock() - closed), privacy: .public)s lid closed, writes=\(self.writes, privacy: .public) reclaims=\(self.reclaims, privacy: .public) failures=\(self.failures, privacy: .public)")
         }
         statsSince = nil
         statsLastFrame = nil
@@ -437,7 +438,7 @@ final class LogoLight {
             return
         }
         guard now - since >= 60 else { return }
-        Self.log.info("""
+        Self.log.notice("""
             lid closed \(Int(now - (self.closedAt ?? now)), privacy: .public)s phase=\(self.phase.rawValue, privacy: .public) \
             pattern=\(self.pattern.rawValue, privacy: .public) frames=\(self.statsFrames, privacy: .public) \
             maxGap=\(String(format: "%.3f", self.statsMaxGap), privacy: .public)s writes=\(self.writes - self.statsBase.writes, privacy: .public) \

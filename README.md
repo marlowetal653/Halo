@@ -107,6 +107,7 @@ build/Halo.app/Contents/MacOS/Halo --selftest   # unit checks, in temporary fold
 python3 tests/simulate.py           # end to end: fake lid, fake LED, fake sessions, real hooks
 build/Halo.app/Contents/MacOS/Halo --logo-test 120   # every pattern on the real logo (needs sleep disabled; or use Play Test Patterns)
 build/Halo.app/Contents/MacOS/Halo --jobs 20     # what Halo would call a job right now, every 2 s
+log show --predicate 'subsystem == "app.halo.Halo"' --last 1h   # once-a-minute logo stats while the lid was closed
 swift scripts/make_icons.swift      # redraws Resources/AppIcon.icns and the menu-bar icons from code
 ```
 
