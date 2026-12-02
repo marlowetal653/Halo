@@ -46,7 +46,7 @@ While Halo is on, it reads each of your processes' CPU time from the kernel ever
 - Any other process above 80% of a core for 30 seconds is a job of its own ("heavy: ffmpeg").
 - Coding agents are shown as agents, and the builds and tests they start count as the agent working.
 
-The watch list is `~/.halo/watch.txt` (**Settings → Edit Watch List…**): one word per line, `*` as a wildcard. The defaults catch most self-hosted CI runners (`*-ci`, `*ci-runner*`, `*-runner`, `actions-runner`) and common build tools (`xcodebuild`, `swift-build`, `cargo`, `gradle`, `docker`, `npm`, `pnpm`, `yarn`, `bun`, `pytest`, `make`, `ninja`, `bazel`). Turn jobs off with **Settings → Show Heavy Jobs**.
+The watch list is `~/.halo/watch.txt` (**Settings → Edit Watch List…**): one word per line, `*` as a wildcard. The defaults catch most self-hosted CI runners (`*-ci`, `*ci-runner*`, `*-runner`, `actions-runner`) and common build tools (`xcodebuild`, `swift-build`, `cargo`, `gradle`, `docker`, `npm`, `pnpm`, `yarn`, `bun`, `pytest`, `make`, `ninja`, `bazel`). Turn jobs off with **Settings → Show Jobs in Progress**.
 
 ## Install
 
@@ -96,7 +96,7 @@ What has been verified on real hardware so far: the logo animates with the lid c
 
 - **Agents.** Claude Code writes one file per running session in `~/.claude/sessions/` with a status: `busy`, `waiting` (a dialog waits for you, with a `waitingFor` reason), `idle` or `shell`. That is Halo's main signal: it changes the moment you answer and never times out. A session that disappears while busy or waiting (process gone, no clean exit) counts as an error. The hooks add API errors (`StopFailure`) and cover agents with no session file (Codex, older Claude Code): for those, "waiting" is trusted for 6 hours and "working" for 1 hour after the last event.
 - **The logo.** The lit logo is a PWM-driven LED, IORegistry node `IODeviceTree:/arm-io/pwm1/bklb-backlight`. macOS drives it while the lid is open and switches it off when the lid closes. Halo then writes the duty cycle (`set-duty-cycle`, `set-hz`, `set-enabled`) with plain IOKit, reads it back, and writes again if macOS switched it off. With the lid open it writes only when you turned on **Show Status With the Lid Open**, and puts macOS's level back afterwards. It switches the LED off when it stops (Halo off, quit, app gone).
-- **Status.** A pure function turns the session list, the hook events, the jobs, the battery and "when did you last look" into one state (see `StatusEngine` in `Sources/Agents.swift`). Priority: needs you, error, agents working, job, all done, off; low battery is an overlay.
+- **Status.** A pure function turns the session list, the hook events, the jobs, the battery and "when did you last look" into one state (see `StatusEngine` in `Sources/Agents.swift`). Priority: needs you, error, agents working, all done, job, off ("all done" means it is your turn, which matters more than a job still running in the background, and only a job that finished counts as work done); low battery is an overlay.
 - **Turn-on.** After the lid closes, macOS keeps switching its logo off for about 10 seconds, and again when the display sleeps. Halo checks the lid 4 times a second, shows the status at once, and while macOS fights it rewrites the LED in a fast burst (about 240 times a second, 26 µs each) so macOS's off moments last only milliseconds.
 
 ## Building and tests

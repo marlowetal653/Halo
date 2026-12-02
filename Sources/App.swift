@@ -415,7 +415,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             s.addItem(check("Flash Faster After 10 min Waiting", settings.escalation, #selector(toggleEscalation)))
             s.addItem(.separator())
         }
-        s.addItem(check("Show Heavy Jobs (CI Runners, Builds)", settings.showJobs, #selector(toggleJobs)))
+        s.addItem(check("Show Jobs in Progress (CI Runners, Builds)", settings.showJobs, #selector(toggleJobs)))
         s.addItem(action("   Edit Watch List…", #selector(editWatchList)))
         s.addItem(.separator())
         s.addItem(info("Turn Off on Battery Below"))

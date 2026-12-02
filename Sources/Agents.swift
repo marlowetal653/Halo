@@ -465,20 +465,23 @@ enum StatusEngine {
             if let row, !shadowed || row.attention { rows.append(row) }
         }
         if let p = i.awakeProblem { failed = true; reason = reason ?? p }
-        if let j = i.jobSeenAt, j > i.ackAt { worked = true }   // a job ran (or finished) since you looked
+        // A job that FINISHED since you looked counts as work done; one still running does not
+        // (a dev server or CI runner may run for hours while the agent waits for you).
+        if i.jobs.isEmpty, let j = i.jobSeenAt, j > i.ackAt { worked = true }
 
         let lowBattery: Bool = {
             guard let b = i.battery, b.onBattery else { return false }
             return b.percent < (i.autoOffPercent > 0 ? i.autoOffPercent + 5 : 20)
         }()
 
-        // Low battery never hides an agent: it is an overlay, and the whole pattern only when nothing else shows.
+        // "All done" (your turn) beats a job still running in the background. Low battery never hides
+        // anything: it is an overlay, and the whole pattern only when nothing else shows.
         let status: LogoStatus
         if needsYou { status = .needsYou }
         else if failed { status = .error }
         else if working { status = .working }
-        else if !i.jobs.isEmpty { status = .job }
         else if worked { status = .allDone }
+        else if !i.jobs.isEmpty { status = .job }
         else if lowBattery { status = .lowBattery }
         else { status = .off }
         return StatusResult(status: status, waitingSince: needsYou ? waitingSince : nil,

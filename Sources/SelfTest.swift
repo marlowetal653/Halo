@@ -439,6 +439,13 @@ func runSelfTest() -> Never {
     var iJobDone = base
     iJobDone.jobSeenAt = T0 - 30
     ok("status: a job finished since you looked → all done", S(iJobDone).status == .allDone)
+    var iTurn = base
+    iTurn.tracker.busySeenAt = T0 - 60                      // the agent worked, then finished
+    iTurn.jobs = [Job(id: "dev", label: "npm", cpu: 40)]     // a dev server keeps running
+    iTurn.jobSeenAt = T0
+    ok("status: agent done + a job still running → all done (your turn beats the job)", S(iTurn).status == .allDone)
+    iTurn.ackAt = T0 - 10                                   // you opened the lid since: seen
+    ok("status: …after you looked, the running job shows", S(iTurn).status == .job)
 
     // MARK: Reliable keep-awake (root keeper)
     let leaseDir = tmp.appendingPathComponent("lease")
