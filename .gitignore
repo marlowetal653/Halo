@@ -1,0 +1,5 @@
+build/
+tests/out/
+# Local reference material (third-party clones and old experiments): never part of Halo.
+src/
+.DS_Store
