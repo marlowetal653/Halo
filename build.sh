@@ -22,9 +22,12 @@ if [ "$1" = "install" ]; then
   rm -rf "$DEST.new"
   cp -R "$APP" "$DEST.new"
   # Quit a running Halo first: it switches the logo off and gives lid sleep back on SIGTERM.
-  if pgrep -x Halo >/dev/null 2>&1; then
-    pkill -TERM -x Halo || true
-    for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -x Halo >/dev/null 2>&1 || break; sleep 0.5; done
+  # Only your own Halo processes: the root keeper is not yours to signal, and it gives sleep back by
+  # itself the moment the app exits.
+  ME=$(id -u)
+  if pgrep -U "$ME" -x Halo >/dev/null 2>&1; then
+    pkill -TERM -U "$ME" -x Halo || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -U "$ME" -x Halo >/dev/null 2>&1 || break; sleep 0.5; done
   fi
   # Swap in one move each: a half-copied app is never visible.
   rm -rf "$DEST.old"
