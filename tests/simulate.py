@@ -41,10 +41,12 @@ class Sim:
             os.makedirs(d)
         self.lid = os.path.join(OUT, "lid")
         self.battery = os.path.join(OUT, "battery")
+        self.jobs = os.path.join(OUT, "jobs")
+        open(self.jobs, "w").write("")
         self.set_lid("open")
         self.set_battery("80 ac")
         self.env = dict(os.environ, HALO_HOME=self.home, HALO_CLAUDE_DIR=self.claude, HALO_CODEX_HOME=self.codex,
-                        HALO_FAKE_LID=self.lid, HALO_FAKE_BATTERY=self.battery, HALO_FAKE_LED="1",
+                        HALO_FAKE_LID=self.lid, HALO_FAKE_BATTERY=self.battery, HALO_FAKE_LED="1", HALO_FAKE_JOBS=self.jobs,
                         HALO_POLL="0.5", HALO_LOGO_SETTLE="1", HALO_ESCALATE_AFTER="4")
         # Quiet hours off so the time of day does not change the brightness under test.
         self.app = subprocess.Popen([APP, "--simulate", "240", "-quietHours", "<false/>", "-brightness", "<real>1</real>"],
@@ -167,6 +169,12 @@ def main():
         ok = s.wait(lambda t: t.get("phase") == "showing" and t.get("status") == "off" and t.get("led") == 0, 15)
         check("closed again with nothing new → dark (opening the lid counts as seen)", ok, json.dumps(s.tick()))
 
+        open(s.jobs, "w").write("citadel-ci-runner · containers 140\n")
+        check("a CI job running → job pattern (soft tick)", s.wait(lambda t: t.get("status") == "job" and t.get("pattern") == "job"), json.dumps(s.tick()))
+        open(s.jobs, "w").write("")
+        check("job finished → all done", s.wait(lambda t: t.get("status") == "allDone"), json.dumps(s.tick()))
+        s.set_lid("open"); s.wait(lambda t: t.get("phase") == "released"); s.set_lid("closed")
+        s.wait(lambda t: t.get("phase") == "showing" and t.get("status") == "off", 15)
         s.set_battery("18 battery")
         check("unplugged at 18% → low battery blip", s.wait(lambda t: t.get("status") == "lowBattery"), json.dumps(s.tick()))
         s.set_battery("10 battery")

@@ -30,6 +30,8 @@ final class Settings {
     var logoEnabled: Bool { get { bool("logoEnabled", true) } set { store.set(newValue, forKey: "logoEnabled") } }
     /// Also show the status while the lid is open (macOS's own glow comes back when this is off).
     var logoLidOpen: Bool { get { bool("logoLidOpen", false) } set { store.set(newValue, forKey: "logoLidOpen") } }
+    /// Show heavy jobs (CI runners, builds, test runs) in the menu and on the logo.
+    var showJobs: Bool { get { bool("showJobs", true) } set { store.set(newValue, forKey: "showJobs") } }
     /// Logo brightness cap: 1, 0.6 or 0.3.
     var brightness: Double {
         get { min(1, max(0.3, store.object(forKey: "brightness") as? Double ?? 1)) }

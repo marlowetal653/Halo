@@ -56,8 +56,9 @@ enum Env {
     /// Simulation only: a file containing e.g. "18 battery" or "80 ac" replaces the battery reading.
     static var fakeBatteryFile: String? { dryRun ? get("HALO_FAKE_BATTERY") : nil }
     static var fakeLED: Bool { dryRun && get("HALO_FAKE_LED") == "1" }
+    /// Simulation only: jobs come from this file ("label cpu" per line), never from your real processes.
+    static var fakeJobsFile: String? { dryRun ? get("HALO_FAKE_JOBS") : nil }
     static var pollInterval: Double { dryRun ? (get("HALO_POLL").flatMap(Double.init) ?? 2) : 2 }
-    static var settleSeconds: Double { dryRun ? (get("HALO_LOGO_SETTLE").flatMap(Double.init) ?? 10) : 10 }
     static var escalateAfter: Double { dryRun ? (get("HALO_ESCALATE_AFTER").flatMap(Double.init) ?? 600) : 600 }
 
     /// Private folder: it holds which agents ran and when.

@@ -11,7 +11,7 @@ import os
 // One LED, white only: every state has its own rhythm, and the most urgent state wins.
 
 enum LogoStatus: String, CaseIterable {
-    case needsYou, error, lowBattery, working, allDone, off
+    case needsYou, error, lowBattery, working, job, allDone, off
 
     var label: String {
         switch self {
@@ -19,6 +19,7 @@ enum LogoStatus: String, CaseIterable {
         case .error: return "an agent hit an error"
         case .lowBattery: return "battery low"
         case .working: return "agents working"
+        case .job: return "a job is running"
         case .allDone: return "all done"
         case .off: return "nothing running"
         }
@@ -26,7 +27,7 @@ enum LogoStatus: String, CaseIterable {
 }
 
 enum LogoPattern: String, CaseIterable {
-    case needsYou, needsYouEscalated, error, lowBattery, working, allDone, off, armed
+    case needsYou, needsYouEscalated, error, lowBattery, working, job, allDone, off, armed
 
     var label: String {
         switch self {
@@ -35,6 +36,7 @@ enum LogoPattern: String, CaseIterable {
         case .error: return "3 blinks — an agent hit an error"
         case .lowBattery: return "short blip — battery low"
         case .working: return "breathing — agents working"
+        case .job: return "soft tick every 2 s — a job is running"
         case .allDone: return "steady glow — all done"
         case .off: return "dark — nothing running"
         case .armed: return "3 slow fades — armed"
@@ -57,16 +59,20 @@ enum LogoPattern: String, CaseIterable {
             return t.truncatingRemainder(dividingBy: 6) < 0.15 ? 0.25 : 0
         case .working:
             return 0.15 + 0.55 * (1 - cos(2 * .pi * t / 3)) / 2
+        case .job:
+            // A dim floor and one soft 0.5 s pulse every 2 s: a tick, not a wave like "working".
+            let x = t.truncatingRemainder(dividingBy: 2)
+            return x < 0.5 ? 0.06 + 0.4 * sin(.pi * x / 0.5) * sin(.pi * x / 0.5) : 0.06
         case .allDone:
             return 0.35
         case .off:
             return 0
         case .armed:
-            return t < armedDuration ? 0.7 * (1 - cos(2 * .pi * t)) / 2 : 0
+            return t < armedDuration ? 0.7 * (1 - cos(2 * .pi * t / armedDuration)) / 2 : 0
         }
     }
 
-    static let armedDuration: Double = 3
+    static let armedDuration: Double = 1
 
     /// Seconds between frames: fast enough for the flashes, slow when nothing moves.
     var frameInterval: Double {
@@ -86,13 +92,14 @@ enum LogoPattern: String, CaseIterable {
         case .error: return .error
         case .lowBattery: return .lowBattery
         case .working: return .working
+        case .job: return .job
         case .allDone: return .allDone
         case .off: return .off
         }
     }
 
     /// "Play test patterns": every pattern once, in a loop.
-    static let demo: [(LogoPattern, Double)] = [(.working, 9), (.needsYou, 6), (.needsYouEscalated, 6), (.error, 8),
+    static let demo: [(LogoPattern, Double)] = [(.working, 9), (.job, 8), (.needsYou, 6), (.needsYouEscalated, 6), (.error, 8),
                                                (.lowBattery, 7), (.allDone, 4), (.off, 2)]
     static func demoPattern(at t: Double) -> LogoPattern {
         let cycle = demo.reduce(0) { $0 + $1.1 }
@@ -217,6 +224,13 @@ final class LogoLight {
     private var macOSLevel: Double?
     private var drivingOpen = false
     static let openSettle: Double = 1
+    /// macOS keeps switching its logo off for ~10 s after the lid closes, and again later (when the display
+    /// sleeps). Instead of waiting, Halo shows the status at once and, while macOS fights, writes in a fast
+    /// burst so macOS's off-gaps last milliseconds.
+    static let burstAfterClose: Double = 12
+    static let burstHold: Double = 1.5
+    static let burstInterval: Double = 1.0 / 240
+    private var lastReclaimAt: Double = 0
 
     private(set) var phase: Phase = .released
     private(set) var pattern: LogoPattern = .off
@@ -242,11 +256,6 @@ final class LogoLight {
     private var statsLastFrame: Double?
     private var statsBase = (writes: 0, reclaims: 0, failures: 0)
     private static let log = Logger(subsystem: "app.halo.Halo", category: "logo")
-
-    /// macOS fades its logo out and keeps switching the LED off for ~9 s after the lid closes
-    /// (measured on Mac17,10, macOS 27.2): wait it out instead of flickering against it.
-    var settleSeconds: Double = Env.settleSeconds
-    static let settleMax: Double = 15
 
     var isSupported: Bool { output != nil }
     var demoRunning: Bool { (demoUntil ?? 0) > clock() }
@@ -316,7 +325,7 @@ final class LogoLight {
                 lastLevel = nil
                 phase = .released
             }
-            if closedAt == nil { closedAt = now; enter(.settling, now) }
+            if closedAt == nil { closedAt = now; enter(.armed, now) }   // no waiting: show at once
         } else if !drivingOpen {
             // Lid open with the lid-open setting: give macOS a moment (it restores its own level when the lid
             // opens), remember that level, then drive the logo.
@@ -329,7 +338,7 @@ final class LogoLight {
         let reading = out.read()
 
         // macOS switched it off behind our back: count it and write again at once.
-        if let last = lastLevel, last > 0, let r = reading, !r.enabled { reclaims += 1; lastWriteAt = 0 }
+        if let last = lastLevel, last > 0, let r = reading, !r.enabled { reclaims += 1; lastWriteAt = 0; lastReclaimAt = now }
 
         var level: Double?
         switch phase {
@@ -342,9 +351,7 @@ final class LogoLight {
                 enter(.showing, now)
             }
         case .settling:
-            let since = now - (closedAt ?? now)
-            let macOSDone = reading.map { !$0.enabled } ?? true
-            if (since >= settleSeconds && macOSDone) || since >= Self.settleMax { enter(.armed, now) }
+            enter(.armed, now)
         case .armed:
             if now - phaseSince >= LogoPattern.armedDuration {
                 enter(.showing, now)
@@ -380,8 +387,11 @@ final class LogoLight {
                 lastWriteAt = now
             }
         }
+        let fighting = !drivingOpen && closedAt != nil
+            && (now - (closedAt ?? now) < Self.burstAfterClose || now - lastReclaimAt < Self.burstHold)
         switch phase {
-        case .settling: schedule(drivingOpen ? 0.25 : 0.5)
+        case .settling: schedule(0.25)
+        case _ where fighting: schedule(Self.burstInterval)
         case .armed: schedule(1.0 / 30)
         default: schedule(lowBatteryOverlay ? min(current.frameInterval, 0.05) : current.frameInterval)
         }
@@ -413,6 +423,7 @@ final class LogoLight {
         macOSLevel = nil
         lastLevel = nil
         closedAt = nil
+        lastReclaimAt = 0
         phase = .released
     }
 
@@ -464,7 +475,6 @@ func runLogoTest(seconds: Double) -> Never {
         exit(2)
     }
     let light = LogoLight(output: led, lidClosed: { Lid.hardwareClosed() })
-    light.settleSeconds = 10
     func finish(_ why: String) -> Never {
         light.shutdown()
         print("{\"end\":\"\(why)\",\"writes\":\(light.writes),\"failures\":\(light.failures),\"reclaims\":\(light.reclaims)}")

@@ -14,6 +14,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var hookSessions: [HookSession] = []
     var result = StatusResult.empty
     var battery: Battery?
+    let jobTracker = JobTracker()
+    var jobs: [Job] = []
+    var jobSeenAt: Double?
 
     var ackAt = Date().timeIntervalSince1970
     var closedSince: Double?
@@ -29,6 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var demoEnd: DispatchWorkItem?
     let started = Date().timeIntervalSince1970
     var pollTimer: Timer?
+    var lidTimer: Timer?
     var signalSources: [DispatchSourceSignal] = []
     var shuttingDown = false
     /// Held while Halo is on: App Nap must not throttle the safety checks or the logo animation.
@@ -109,6 +113,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         t.tolerance = Env.pollInterval / 4
         RunLoop.main.add(t, forMode: .common)
         pollTimer = t
+        // The lid itself is checked 4 times a second (one cheap IOKit read): the logo reacts at once.
+        let lid = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { if let self, Lid.closed() != self.lidWasClosed { self.poll() } }
+        }
+        lid.tolerance = 0.05
+        RunLoop.main.add(lid, forMode: .common)
+        lidTimer = lid
         poll()
     }
 
@@ -210,6 +221,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         tracker.observe(registry, now: now)
         hookSessions = HookFold.fold(events.events)
         battery = Battery.read()
+        // Heavy jobs (CI runners, builds): sampled only while Halo is on (about 5 ms per poll).
+        if settings.showJobs && haloIsOn {
+            jobs = jobTracker.jobs(now: now, agentPids: Set(registry.filter { $0.alive }.map { $0.pid }))
+            if !jobs.isEmpty { jobSeenAt = now }
+        } else {
+            jobs = []
+        }
 
         awake.verify()          // the keeper may have stopped by itself (heat, battery, killed): Halo is then off
         safetyCheck(now: now)
@@ -223,6 +241,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         i.battery = battery
         i.autoOffPercent = settings.batteryAutoOff
         i.awakeProblem = awake.isOn ? awake.problem : nil
+        i.jobs = jobs
+        i.jobSeenAt = jobSeenAt
         i.now = now
         result = StatusEngine.compute(i)
         let pattern = LogoPattern.pattern(for: result.status, waitingFor: result.waitingSince.map { now - $0 },
@@ -374,6 +394,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
+        if !jobs.isEmpty {
+            menu.addItem(.separator())
+            menu.addItem(info("Jobs"))
+            for j in jobs.prefix(6) { menu.addItem(info("▸ \(j.label) · \(Int(j.cpu.rounded()))% CPU")) }
+        }
+
         menu.addItem(.separator())
         let settingsItem = NSMenuItem(title: "Settings", action: nil, keyEquivalent: "")
         let s = NSMenu()
@@ -389,6 +415,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             s.addItem(check("Flash Faster After 10 min Waiting", settings.escalation, #selector(toggleEscalation)))
             s.addItem(.separator())
         }
+        s.addItem(check("Show Heavy Jobs (CI Runners, Builds)", settings.showJobs, #selector(toggleJobs)))
+        s.addItem(action("   Edit Watch List…", #selector(editWatchList)))
+        s.addItem(.separator())
         s.addItem(info("Turn Off on Battery Below"))
         for pct in [10, 15, 20, 0] {
             let it = check(pct == 0 ? "   Never" : "   \(pct)%", settings.batteryAutoOff == pct, #selector(setBatteryAutoOff(_:)))
@@ -438,6 +467,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func toggleLogo() { settings.logoEnabled.toggle(); logo.setActive(awake.isOn && !demoKeptAwake && settings.logoEnabled) }
+    @objc func toggleJobs() { settings.showJobs.toggle() }
+    @objc func editWatchList() {
+        _ = jobTracker.watchList()   // writes the default list on first use
+        NSWorkspace.shared.open(jobTracker.watchFile)
+    }
     @objc func toggleLidOpen() { settings.logoLidOpen.toggle(); logo.frame() }
     @objc func setBrightness(_ sender: NSMenuItem) { settings.brightness = Double(sender.tag) / 100 }
     @objc func toggleQuiet() { settings.quietHours.toggle() }

@@ -40,14 +40,14 @@ func runSelfTest() -> Never {
        && abs(LogoPattern.level(.working, at: 1.5) - 0.7) < 0.001 && abs(LogoPattern.level(.working, at: 0) - 0.15) < 0.001)
     ok("pattern: all done steady, off dark", stride(from: 0.0, to: 6, by: 0.1).allSatisfy {
         LogoPattern.level(.allDone, at: $0) == 0.35 && LogoPattern.level(.off, at: $0) == 0 })
-    ok("pattern: armed = 3 slow fades then dark", risingEdges(.armed, over: 3.5, above: 0.6) == 3 && LogoPattern.level(.armed, at: 3.1) == 0)
+    ok("pattern: armed = 1 quick fade then dark", risingEdges(.armed, over: 1.5, above: 0.6) == 1 && LogoPattern.level(.armed, at: 1.1) == 0)
     ok("pattern: escalates only after 10 min, only if enabled",
        LogoPattern.pattern(for: .needsYou, waitingFor: 599, escalation: true, escalateAfter: 600) == .needsYou
        && LogoPattern.pattern(for: .needsYou, waitingFor: 600, escalation: true, escalateAfter: 600) == .needsYouEscalated
        && LogoPattern.pattern(for: .needsYou, waitingFor: 5000, escalation: false, escalateAfter: 600) == .needsYou
        && LogoPattern.pattern(for: .working, waitingFor: 5000, escalation: true, escalateAfter: 600) == .working)
-    ok("pattern: demo plays every status pattern", Set(stride(from: 0.0, to: 42, by: 0.5).map { LogoPattern.demoPattern(at: $0) })
-       == Set([.working, .needsYou, .needsYouEscalated, .error, .lowBattery, .allDone, .off]))
+    ok("pattern: demo plays every status pattern", Set(stride(from: 0.0, to: 50, by: 0.5).map { LogoPattern.demoPattern(at: $0) })
+       == Set([.working, .job, .needsYou, .needsYouEscalated, .error, .lowBattery, .allDone, .off]))
 
     // MARK: Settings
     let settings = Settings(store: MemoryStore())
@@ -390,6 +390,56 @@ func runSelfTest() -> Never {
     let cperm = ((try? fm.attributesOfItem(atPath: Env.codexHome.appendingPathComponent("hooks.json").path))?[.posixPermissions] as? NSNumber)?.intValue
     ok("installer: a new hooks file is private (600)", cperm == 0o600)
 
+    // MARK: Heavy jobs (CI runners, builds)
+    ok("jobs: a pattern matches a whole path component", JobDetector.match("/usr/bin/make -j8", "make") == "make"
+       && JobDetector.match("/opt/homebrew/bin/cmake ..", "make") == nil && JobDetector.match("/usr/bin/bundle exec", "bun") == nil)
+    ok("jobs: wildcards name the job after the matched folder",
+       JobDetector.match("/bin/bash /Users/me/Library/Application Support/galac6-ci/supervisor.sh web-1", "*-ci") == "galac6-ci")
+    ok("jobs: Runner.Worker.dll matches Runner.Worker", JobDetector.match("/opt/runner/bin/Runner.Worker.dll spawnclient", "Runner.Worker") != nil)
+    func P(_ pid: Int32, _ ppid: Int32, _ name: String, _ cpu: Double, heavySince: Double? = nil) -> ProcSample {
+        ProcSample(pid: pid, ppid: ppid, name: name, cpu: cpu, heavySince: heavySince)
+    }
+    let jobLines: [Int32: String] = [
+        10: "/bin/bash /Users/me/Library/Application Support/citadel-ci-runner/supervisor.sh 1",
+        11: "/usr/bin/caffeinate -s /bin/bash supervisor.sh",
+        12: "/opt/homebrew/bin/npm test",
+        13: "/usr/local/bin/node jest",
+        20: "/Users/me/.local/bin/claude",
+        21: "/usr/bin/swift build",
+        30: "/Applications/OrbStack.app/Contents/Frameworks/OrbStack Helper.app/Contents/MacOS/OrbStack Helper vmgr",
+        31: "/usr/local/bin/docker run --rm web",
+        40: "/usr/local/bin/ffmpeg -i in.mov out.mp4",
+    ]
+    let watch = JobDetector.parseWatchList(JobDetector.defaultWatchList)
+    func J(_ samples: [ProcSample], agents: Set<Int32> = [], now: Double = 1000) -> [Job] {
+        JobDetector.jobs(samples: samples, commandLine: { jobLines[$0] }, watch: watch, agentPids: agents, now: now)
+    }
+    let ciTree = [P(10, 1, "bash", 0), P(11, 10, "caffeinate", 0), P(12, 10, "npm", 5), P(13, 12, "node", 140)]
+    ok("jobs: a busy CI runner tree is one job, named after the outermost watched process",
+       J(ciTree).map { $0.label } == ["citadel-ci-runner"] && Int(J(ciTree).first?.cpu ?? 0) == 145)
+    ok("jobs: an idle CI runner waiting for work is not a job", J([P(10, 1, "bash", 0.5), P(11, 10, "caffeinate", 0)]).isEmpty)
+    ok("jobs: work started by an agent is the agent working, not a job", J([P(20, 1, "claude", 30), P(21, 20, "swift", 200)], agents: [20]).isEmpty)
+    ok("jobs: an unlisted process at 90% for 40 s is a heavy job",
+       J([P(40, 1, "ffmpeg", 90, heavySince: 960)]).first?.label == "heavy: ffmpeg")
+    ok("jobs: …but not after only 10 s", J([P(40, 1, "ffmpeg", 90, heavySince: 990)]).isEmpty)
+    ok("jobs: container work counts, named after the watched launcher",
+       J([P(30, 1, "OrbStack Helper", 120), P(10, 1, "bash", 0), P(31, 10, "docker", 0)]).first?.label == "citadel-ci-runner · containers")
+    ok("jobs: a quiet container VM is not a job", J([P(30, 1, "OrbStack Helper", 12)]).isEmpty)
+    ok("jobs: Halo and the Claude app are never jobs",
+       J([P(50, 1, "Halo", 99, heavySince: 900), P(51, 1, "Claude Helper (Renderer)", 99, heavySince: 900)]).isEmpty)
+    ok("pattern: a job = one soft tick every 2 s over a dim floor", risingEdges(.job, over: 6, above: 0.3) == 3
+       && stride(from: 0.0, to: 6, by: 0.01).allSatisfy { (0.059...0.461).contains(LogoPattern.level(.job, at: $0)) }
+       && abs(LogoPattern.level(.job, at: 1.5) - 0.06) < 0.001)
+    var iJob = base
+    iJob.jobs = [Job(id: "x", label: "citadel-ci-runner", cpu: 150)]
+    iJob.jobSeenAt = T0
+    ok("status: a job alone → job", S(iJob).status == .job)
+    iJob.registry = [R("s", "busy")]
+    ok("status: agents working outrank a job", S(iJob).status == .working)
+    var iJobDone = base
+    iJobDone.jobSeenAt = T0 - 30
+    ok("status: a job finished since you looked → all done", S(iJobDone).status == .allDone)
+
     // MARK: Reliable keep-awake (root keeper)
     let leaseDir = tmp.appendingPathComponent("lease")
     try? fm.createDirectory(at: leaseDir, withIntermediateDirectories: true)
@@ -422,25 +472,24 @@ func runSelfTest() -> Never {
     var now = 5000.0, closed = false, cap = 1.0
     let light = LogoLight(output: led, lidClosed: { closed }, clock: { now })
     light.cap = { cap }
-    light.settleSeconds = 10
     light.setActive(true)
     light.update(.working)
     ok("logo: lid open → no write", led.writes == 0 && light.phase == .released)
     closed = true; light.frame()
-    now += 5; light.frame()
-    ok("logo: lid closed → waits for macOS to dim its logo", light.phase == .settling && led.writes == 0)
-    now += 5.1; light.frame()
-    ok("logo: then armed", light.phase == .armed)
+    ok("logo: lid closed → armed at once, no waiting", light.phase == .armed)
     now += 0.5; light.frame()
     ok("logo: armed writes the LED", led.level > 0.6)
-    now += 3; light.frame()
-    ok("logo: then the status pattern", light.phase == .showing && (0.149...0.701).contains(led.level))
+    led.macOSSwitchesOff(); now += 0.004; light.frame()
+    ok("logo: macOS fighting right after the close → rewritten at once (burst)", led.level > 0 && light.reclaims >= 1)
+    now += 0.6; light.frame()
+    ok("logo: then the status pattern within ~1 s of the close", light.phase == .showing && (0.149...0.701).contains(led.level))
     light.update(.needsYou)
     ok("logo: new pattern starts at its beginning", led.level == 1)
     now += 0.2; light.frame()
+    let reclaimsBefore = light.reclaims
     led.macOSSwitchesOff()
     now += 0.01; light.frame()
-    ok("logo: LED switched off by macOS → lit again and counted", light.reclaims == 1 && led.level > 0)
+    ok("logo: LED switched off by macOS → lit again and counted", light.reclaims == reclaimsBefore + 1 && led.level > 0)
     cap = 0.3
     light.update(.allDone); now += 0.1; light.frame()
     ok("logo: brightness cap applied", abs(led.level - 0.35 * 0.3) < 0.001)
@@ -448,14 +497,14 @@ func runSelfTest() -> Never {
     closed = false; light.frame()
     // The off-write is refused by the real LED once the physical lid is open; macOS takes it back.
     ok("logo: lid opened → handed back to macOS", light.phase == .released && led.writes == writesBefore + 1 && light.lastLevel == nil)
-    closed = true; led.macOSSwitchesOff(); light.frame(); now += 11; light.frame(); now += 3.1; light.frame()
+    closed = true; led.macOSSwitchesOff(); light.frame(); now += 1.1; light.frame()
     ok("logo: closed again → armed again, then shown", light.phase == .showing && led.level > 0)
     light.setActive(false)
     ok("logo: Halo off with the lid closed → LED off and released", led.level == 0 && light.phase == .released)
     now += 30; light.frame()
     ok("logo: stays dark while off", led.level == 0 && light.phase == .released)
     light.startDemo(seconds: 90)
-    now += 11; light.frame(); now += 3.1; light.frame()
+    now += 0.1; light.frame(); now += 1.1; light.frame()
     ok("logo: test patterns play even while off", light.phase == .showing && light.demoRunning)
     now += 100; light.frame()
     ok("logo: test patterns end by themselves", !light.demoRunning && led.level == 0 && light.phase == .released)
@@ -469,7 +518,6 @@ func runSelfTest() -> Never {
     var openNow = 9000.0, openClosed = false, openMode = true
     let openLight = LogoLight(output: openLED, lidClosed: { openClosed }, clock: { openNow })
     openLight.lidOpenMode = { openMode }
-    openLight.settleSeconds = 10
     openLight.setActive(true); openLight.update(.working)
     ok("logo: lid-open mode waits a moment before driving", openLight.phase == .settling && openLED.level == 0.8)
     openNow += 1.1; openLight.frame()
@@ -480,13 +528,12 @@ func runSelfTest() -> Never {
        && !openLED.openLidWrites)
     openMode = true; openNow += 0.1; openLight.frame(); openNow += 1.1; openLight.frame()
     openClosed = true; openLED.macOSSwitchesOff(); openNow += 0.1; openLight.frame()
-    ok("logo: lid closed during a lid-open drive → settles like a normal close", openLight.phase == .settling && !openLED.openLidWrites)
+    ok("logo: lid closed during a lid-open drive → armed like a normal close", openLight.phase == .armed && !openLED.openLidWrites)
     openLight.shutdown()
     // Low battery overlay: a dark gap and a blip every 10 s, the pattern in between.
     let batLED = FakeLogoLED()
     var batNow = 20_000.0
     let batLight = LogoLight(output: batLED, lidClosed: { true }, clock: { batNow })
-    batLight.settleSeconds = 0
     batLight.setActive(true); batLight.update(.allDone)
     batNow += 0.6; batLight.frame(); batNow += 3.1; batLight.frame()
     batLight.lowBatteryOverlay = true

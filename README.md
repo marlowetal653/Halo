@@ -14,7 +14,7 @@ Halo is a small macOS menu-bar app for people who run coding agents (Claude Code
 
 - **Turn Halo on and closing the lid no longer puts the Mac to sleep.** Day or night, until you turn it off. It asks for your admin password when you turn it on; turning it off needs none.
 - **On MacBook Pro models with the lit Apple logo (PROLED XDR display), the logo becomes a status light** while the lid is closed: it breathes while agents work, flashes when one needs you, blinks when something broke.
-- **The menu shows every agent** and what it is doing: working, waiting for you (and for what), idle, or failed (and why).
+- **The menu shows every agent** and what it is doing: working, waiting for you (and for what), idle, or failed (and why), and every heavy job (CI runner, build) with its CPU use.
 
 ## The light language
 
@@ -27,14 +27,26 @@ One white LED, so every state has its own rhythm. When several agents run, the m
 | 3 quick blinks, then a pause | **Error**: an API error ended a turn, an agent process died mid-turn, or the Mac could not be kept awake |
 | A short dark gap and one dim blip every 10 s, on top of the pattern | **Battery low** (unplugged, close to the auto-off level). It never hides the agents' state; with nothing else to show, the logo only blips. |
 | Slow breathing, 3 s | **Agents working** |
+| One soft tick every 2 s over a dim glow | **A job is running**: a CI runner, a build, a test run, or another process that stays heavy |
 | Steady dim glow | **All done**: work finished since you last opened the lid |
 | Dark | Nothing ran since you last looked |
-| 3 slow fades, once | **Armed**: shown about 10 s after you close the lid |
+| One quick fade | **Armed**: shown right after you close the lid |
 
 Opening the lid counts as "seen": it clears *all done* and *error*. *Needs you* and *working* are live states.
 Quiet hours (default 23:00 to 07:00) cap the logo at 30%. Brightness can be set to 100, 60 or 30%.
 **Show Status With the Lid Open** (Settings, off by default) also drives the logo while the lid is open; turning it off gives the logo back to macOS at the level it had.
 **Play Test Patterns** in the menu runs every pattern for 90 s: close the lid to watch.
+
+## Jobs: CI runners, builds, test runs
+
+While Halo is on, it reads each of your processes' CPU time from the kernel every 2 s (no admin rights, about 5 ms) and groups busy processes into jobs:
+
+- A process tree whose command line contains a word from the **watch list** is one job while it really uses CPU, so an idle CI runner waiting for work does not count. The job is named after the matched word or folder.
+- Work inside containers counts too: a busy Docker / OrbStack / QEMU virtual machine is a job, named after the watched tool that launched the containers (for example `galac6-ci · containers`).
+- Any other process above 80% of a core for 30 seconds is a job of its own ("heavy: ffmpeg").
+- Coding agents are shown as agents, and the builds and tests they start count as the agent working.
+
+The watch list is `~/.halo/watch.txt` (**Settings → Edit Watch List…**): one word per line, `*` as a wildcard. The defaults catch most self-hosted CI runners (`*-ci`, `*ci-runner*`, `*-runner`, `actions-runner`) and common build tools (`xcodebuild`, `swift-build`, `cargo`, `gradle`, `docker`, `npm`, `pnpm`, `yarn`, `bun`, `pytest`, `make`, `ninja`, `bazel`). Turn jobs off with **Settings → Show Heavy Jobs**.
 
 ## Install
 
@@ -70,7 +82,7 @@ A Mac kept awake under a closed lid keeps using its battery and making heat.
 ## Privacy
 
 Everything stays on your Mac. No network, no telemetry.
-Halo reads Claude Code's own session list (`~/.claude/sessions`), which says whether each session is busy, waiting or idle.
+Halo reads Claude Code's own session list (`~/.claude/sessions`), which says whether each session is busy, waiting or idle. To find jobs it reads your processes' names, CPU time and command lines in memory; nothing about them is stored or sent anywhere.
 The hooks append to `~/.halo/events.jsonl` (private, mode 600). At 5 MB it is renamed to `events.1.jsonl`, replacing the older one, so at most about 10 MB stays on disk; hooks keep logging while Halo is not running. Halo itself only uses the last 24 hours. Each line holds only: time, agent, event name, session id, notification type, the error code of a failed turn, the tool name when it is `AskUserQuestion`, and the working folder. **Never prompts, messages, code, tool input or output.**
 
 ## Supported hardware
@@ -78,13 +90,14 @@ The hooks append to `~/.halo/events.jsonl` (private, mode 600). At 5 MB it is re
 - **Lid-closed awake:** `pmset -a disablesleep`, expected to work on any Apple silicon MacBook; tested on `Mac17,10` only.
 - **Logo status light:** MacBook Pro with PROLED XDR display (lit Apple logo). Tested on a 16-inch M5 Max (`Mac17,10`) with macOS 27.2. On other Macs the logo options are hidden.
 
-What has been verified on real hardware so far: the logo animates with the lid closed with no write failures; macOS keeps switching its logo off for about 9 s after the lid closes, so Halo waits about 10 s before taking over; with the lid open, macOS did not overwrite the logo during a 6-second test. An earlier no-password method (`kPMSetClamshellSleepState`) kept the Mac awake for 27 minutes once, but failed once on battery, so Halo now uses `pmset -a disablesleep` only.
+What has been verified on real hardware so far: the logo animates with the lid closed with no write failures; macOS keeps switching its logo off for about 10 s after the lid closes (and again later, when the display sleeps); with the lid open, macOS did not overwrite the logo during a 6-second test. An earlier no-password method (`kPMSetClamshellSleepState`) kept the Mac awake for 27 minutes once, but failed once on battery, so Halo now uses `pmset -a disablesleep` only.
 
 ## How it works
 
 - **Agents.** Claude Code writes one file per running session in `~/.claude/sessions/` with a status: `busy`, `waiting` (a dialog waits for you, with a `waitingFor` reason), `idle` or `shell`. That is Halo's main signal: it changes the moment you answer and never times out. A session that disappears while busy or waiting (process gone, no clean exit) counts as an error. The hooks add API errors (`StopFailure`) and cover agents with no session file (Codex, older Claude Code): for those, "waiting" is trusted for 6 hours and "working" for 1 hour after the last event.
 - **The logo.** The lit logo is a PWM-driven LED, IORegistry node `IODeviceTree:/arm-io/pwm1/bklb-backlight`. macOS drives it while the lid is open and switches it off when the lid closes. Halo then writes the duty cycle (`set-duty-cycle`, `set-hz`, `set-enabled`) with plain IOKit, reads it back, and writes again if macOS switched it off. With the lid open it writes only when you turned on **Show Status With the Lid Open**, and puts macOS's level back afterwards. It switches the LED off when it stops (Halo off, quit, app gone).
-- **Status.** A pure function turns the session list, the hook events, the battery and "when did you last look" into one state (see `StatusEngine` in `Sources/Agents.swift`).
+- **Status.** A pure function turns the session list, the hook events, the jobs, the battery and "when did you last look" into one state (see `StatusEngine` in `Sources/Agents.swift`). Priority: needs you, error, agents working, job, all done, off; low battery is an overlay.
+- **Turn-on.** After the lid closes, macOS keeps switching its logo off for about 10 seconds, and again when the display sleeps. Halo checks the lid 4 times a second, shows the status at once, and while macOS fights it rewrites the LED in a fast burst (about 240 times a second, 26 µs each) so macOS's off moments last only milliseconds.
 
 ## Building and tests
 
@@ -93,10 +106,11 @@ What has been verified on real hardware so far: the logo animates with the lid c
 build/Halo.app/Contents/MacOS/Halo --selftest   # unit checks, in temporary folders only
 python3 tests/simulate.py           # end to end: fake lid, fake LED, fake sessions, real hooks
 build/Halo.app/Contents/MacOS/Halo --logo-test 120   # every pattern on the real logo (needs sleep disabled; or use Play Test Patterns)
+build/Halo.app/Contents/MacOS/Halo --jobs 20     # what Halo would call a job right now, every 2 s
 swift scripts/make_icons.swift      # redraws Resources/AppIcon.icns and the menu-bar icons from code
 ```
 
-The self-test and the simulation never touch your `~/.claude`, `~/.codex`, `~/.halo` or preferences, never drive the real LED and never run `pmset` (the simulated keeper only logs what it would do).
+The self-test and the simulation never touch your `~/.claude`, `~/.codex`, `~/.halo` or preferences, never drive the real LED, never run `pmset` (the simulated keeper only logs what it would do) and never look at your real processes (jobs come from a test file).
 `--logo-test` drives the real logo; it refuses while the Halo app runs, and unless sleep is already disabled.
 
 ## Recovery

@@ -375,6 +375,9 @@ struct StatusInputs {
     var battery: Battery?
     var autoOffPercent = 15
     var awakeProblem: String?
+    /// Heavy jobs running now (CI runners, builds), and the last time one was seen.
+    var jobs: [Job] = []
+    var jobSeenAt: Double?
     var now: Double = 0
 }
 
@@ -394,6 +397,7 @@ struct StatusResult: Equatable {
     var errorReason: String?
     /// Unplugged and close to the auto-off level: an overlay on the pattern, never hiding the agents.
     var lowBattery = false
+    var jobs: [Job] = []
     static let empty = StatusResult()
 }
 
@@ -461,6 +465,7 @@ enum StatusEngine {
             if let row, !shadowed || row.attention { rows.append(row) }
         }
         if let p = i.awakeProblem { failed = true; reason = reason ?? p }
+        if let j = i.jobSeenAt, j > i.ackAt { worked = true }   // a job ran (or finished) since you looked
 
         let lowBattery: Bool = {
             guard let b = i.battery, b.onBattery else { return false }
@@ -472,11 +477,12 @@ enum StatusEngine {
         if needsYou { status = .needsYou }
         else if failed { status = .error }
         else if working { status = .working }
+        else if !i.jobs.isEmpty { status = .job }
         else if worked { status = .allDone }
         else if lowBattery { status = .lowBattery }
         else { status = .off }
         return StatusResult(status: status, waitingSince: needsYou ? waitingSince : nil,
                             rows: rows.sorted { ($0.attention ? 0 : 1, $0.label) < ($1.attention ? 0 : 1, $1.label) },
-                            errorReason: failed ? reason : nil, lowBattery: lowBattery)
+                            errorReason: failed ? reason : nil, lowBattery: lowBattery, jobs: i.jobs)
     }
 }
